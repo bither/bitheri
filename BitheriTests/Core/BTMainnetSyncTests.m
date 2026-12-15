@@ -25,6 +25,8 @@
 @end
 
 @interface BTPeerManager (MainnetTests)
+- (void)scheduleSyncTimeoutAfter:(NSTimeInterval)delay;
+- (void)syncStopped:(BOOL)notify;
 - (BOOL)hasLocalTipForPeer:(BTPeer *)peer;
 - (BOOL)prepareLocalChainForPeer:(BTPeer *)peer;
 - (BOOL)verifyRelayedBlocks:(NSArray *)blocks fromPeer:(BTPeer *)peer;
@@ -827,6 +829,37 @@
     db.blocks = @[tip, invalid, [self blockAtIndex:0]];
     XCTAssertNil([BTPeer restoreHeaders:record provider:db]);
     XCTAssertNil([peer resumeRecordForBlock:[self alternateTipAfter:[self blockAtIndex:1]]]);
+}
+
+- (void)testSilentDownloadTimesOutOnPeerQueueDespiteAddressRelay {
+    HeaderTestManager *manager = [self managerWithVerifiedLocalTip];
+    HeaderTestPeer *peer = manager.connectedPeers.anyObject;
+    manager.downloadPeer = peer;
+    manager.synchronizing = YES;
+    [self keyValueObservingExpectationForObject:peer keyPath:@"closed" expectedValue:@YES];
+    [[manager valueForKey:@"q"] addOperationWithBlock:^{
+        [manager setValue:@([NSDate timeIntervalSinceReferenceDate] - PROTOCOL_TIMEOUT - 1) forKey:@"lastSyncProgress"];
+        [manager scheduleSyncTimeoutAfter:0.01];
+        [manager peer:peer relayedPeers:@[]];
+    }];
+    [self waitForExpectationsWithTimeout:2 handler:nil];
+}
+
+- (void)testOldTimeoutCannotCloseRestartedDownloadOnSamePeer {
+    HeaderTestManager *manager = [self managerWithVerifiedLocalTip];
+    HeaderTestPeer *peer = manager.connectedPeers.anyObject;
+    manager.downloadPeer = peer;
+    manager.synchronizing = YES;
+    XCTestExpectation *closed = [self keyValueObservingExpectationForObject:peer keyPath:@"closed" expectedValue:@YES];
+    closed.inverted = YES;
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    [queue addOperationWithBlock:^{
+        [manager scheduleSyncTimeoutAfter:0.01];
+        [manager syncStopped:NO];
+        manager.synchronizing = YES;
+    }];
+    [queue waitUntilAllOperationsAreFinished];
+    [self waitForExpectationsWithTimeout:0.25 handler:nil];
 }
 
 - (void)testStandbyRefreshesOnceWhenHigherDownloadPeerLeaves {

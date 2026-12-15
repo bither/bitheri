@@ -67,7 +67,8 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 @property(nonatomic, assign) double filterFpRate;
 @property(nonatomic, assign) NSUInteger taskId, connectFailure;
 //@property (nonatomic, assign) NSTimeInterval earliestKeyTime;
-@property(nonatomic, assign) NSTimeInterval lastRelayTime;
+@property(nonatomic, assign) NSTimeInterval lastSyncProgress;
+@property(nonatomic, assign) NSUInteger syncTimeoutGeneration;
 @property(nonatomic, strong) NSMutableDictionary *txRelays;
 @property(nonatomic, strong) NSMutableDictionary *publishedTx, *publishedCallback;
 @property(nonatomic, strong) NSOperationQueue *q;
@@ -487,6 +488,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
         [self sendConnectedChangeNotification];
         [self sendSyncProgressNotification];
         [self.q addOperationWithBlock:^{
+            self.syncTimeoutGeneration++;
             NSSet *set = self.connectedPeers;
             for (BTPeer *peer in set) {
                 [peer disconnectPeer];
@@ -508,24 +510,38 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
     [self start];
 }
 
+// The serial peer queue has no persistent run loop. Check the session again on that queue.
+- (void)scheduleSyncTimeoutAfter:(NSTimeInterval)delay {
+    NSUInteger generation = ++self.syncTimeoutGeneration;
+    __weak BTPeerManager *weakSelf = self;
+    __weak BTPeer *peer = self.downloadPeer;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        BTPeerManager *manager = weakSelf;
+        [manager.q addOperationWithBlock:^{
+            if (generation != manager.syncTimeoutGeneration || !manager.running || !manager.synchronizing ||
+                    manager.downloadPeer != peer || manager.downloadPeer.status != BTPeerStatusConnected) return;
+            [manager syncTimeout];
+        }];
+    });
+}
+
 - (void)syncTimeout {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-
-    if (self.downloadPeer.checkingMainnetHeaders) {
-        self.lastRelayTime = now; // the header probe has its own per-response deadline
+    if (self.downloadPeer.checkingMainnetHeaders || now < self.lastSyncProgress) {
+        self.lastSyncProgress = now; // header probes have their own per-response deadline
     }
-    if (now - self.lastRelayTime < PROTOCOL_TIMEOUT) { // the download peer relayed something in time, so restart timer
-        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(syncTimeout) object:nil];
-        [self performSelector:@selector(syncTimeout) withObject:nil
-                   afterDelay:PROTOCOL_TIMEOUT - (now - self.lastRelayTime)];
+    NSTimeInterval remaining = PROTOCOL_TIMEOUT - (now - self.lastSyncProgress);
+    if (remaining > 0) {
+        [self scheduleSyncTimeoutAfter:remaining];
     } else {
         DDLogDebug(@"%@:%d chain sync timed out", self.downloadPeer.host, self.downloadPeer.peerPort);
-//        [self.peers removeObject:self.downloadPeer];
         [self.downloadPeer disconnectPeer];
     }
 }
 
 - (void)syncStopped:(BOOL)isSendSyncProgress {
+    self.syncTimeoutGeneration++;
     self.synchronizing = NO;
     self.syncStartHeight = 0;
     if (isSendSyncProgress) {
@@ -546,10 +562,6 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
         }
         [peer sendMemPoolMessage];
     }
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(syncTimeout) object:nil];
-    });
 }
 
 - (void)peerNetworkError:(BTPeer *)peer {
@@ -866,14 +878,13 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
             }];
         }
 
-        self.lastRelayTime = [NSDate timeIntervalSinceReferenceDate];
+        self.lastSyncProgress = [NSDate timeIntervalSinceReferenceDate];
         self.syncStartHeight = self.lastBlockHeight;
         DDLogDebug(@"%@:%d is downloading now", self.downloadPeer.host, self.downloadPeer.peerPort);
         self.synchronizing = YES;
         [self sendSyncProgressNotification];
 
-        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(syncTimeout) object:nil];
-        [self performSelector:@selector(syncTimeout) withObject:nil afterDelay:PROTOCOL_TIMEOUT];
+        [self scheduleSyncTimeoutAfter:PROTOCOL_TIMEOUT];
 
         // request just block headers up to a week before earliestKeyTime, and then merkleblocks after that
         if (self.doneSyncFromSPV) {
@@ -947,8 +958,6 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
     if (!self.running)
         return;
     DDLogDebug(@"%@:%d relayed %d peer(s)", peer.host, peer.peerPort, (int) peers.count);
-    if (peer == self.downloadPeer)
-        self.lastRelayTime = [NSDate timeIntervalSinceReferenceDate];
     // will add relay peer in future, for now only use dns peer
 //    if ([peers count] > MAX_PEERS_COUNT) {
 //        peers = [peers subarrayWithRange:NSMakeRange(0, MAX_PEERS_COUNT)];
@@ -959,8 +968,6 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 - (void)peer:(BTPeer *)peer relayedTransaction:(BTTx *)transaction confirmed:(BOOL) confirmed{
     if (!self.running)
         return;
-
-    if (peer == self.downloadPeer) self.lastRelayTime = [NSDate timeIntervalSinceReferenceDate];
 
     [self.q addOperationWithBlock:^{
         [self registerTransaction:transaction fromPeer:peer confirmed:confirmed];
@@ -1082,19 +1089,19 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 
 - (void)peer:(BTPeer *)peer relayedHeaders:(NSArray *)headers {
     if (!self.running || self.doneSyncFromSPV || peer != self.downloadPeer || !headers.count) return;
-    self.lastRelayTime = [NSDate timeIntervalSinceReferenceDate];
 
     [self.q addOperationWithBlock:^{
         // Once the wallet needs filtered blocks, a late headers reply must not skip transaction matches.
         if (!self.running || self.doneSyncFromSPV || peer != self.downloadPeer) return;
         if (![self verifyRelayedBlocks:headers fromPeer:peer]) return;
-        int oldLastBlockNo = [BTBlockChain instance].lastBlock.blockNo;
+        uint32_t oldLastBlockNo = self.lastBlockHeight;
         int relayedCount = [self.blockChain relayedBlockHeadersForMainChain:headers];
         if (relayedCount < 0) {
             [peer disconnectPeer];
             return;
         }
         if (relayedCount == headers.count) {
+            if (self.lastBlockHeight != oldLastBlockNo) self.lastSyncProgress = [NSDate timeIntervalSinceReferenceDate];
             [peer recordAcceptedBlocks:headers atHeight:self.lastBlockHeight];
             [peer saveVerifiedBlock:self.blockChain.lastBlock];
             [[BTAddressManager instance] blockChainChanged];
@@ -1122,7 +1129,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
             });
         }
 
-        if (oldLastBlockNo != [BTBlockChain instance].lastBlock.blockNo) {
+        if (oldLastBlockNo != self.lastBlockHeight) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [[NSNotificationCenter defaultCenter] postNotificationName:BTPeerManagerLastBlockChangedNotification object:nil];
             });
@@ -1133,7 +1140,6 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 - (void)peer:(BTPeer *)peer relayedBlock:(BTBlock *)block {
     if (!self.running)
         return;
-    if (peer == self.downloadPeer) self.lastRelayTime = [NSDate timeIntervalSinceReferenceDate];
 
     [self.q addOperationWithBlock:^{
         // track the observed bloom filter false positive rate using a low pass filter to smooth out variance
@@ -1158,6 +1164,9 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
             if (result < 0) {
                 [peer disconnectPeer]; // Retry from the stored tip after a local write failure.
             } else if (result > 0) {
+                if (peer == self.downloadPeer && ![self.blockChain.lastBlock.blockHash isEqual:oldLastHash]) {
+                    self.lastSyncProgress = [NSDate timeIntervalSinceReferenceDate];
+                }
                 [peer recordAcceptedBlocks:@[b] atHeight:self.lastBlockHeight];
                 [peer saveVerifiedBlock:self.blockChain.lastBlock];
                 if ((b.blockNo % 500) == 0 || b.txHashes.count > 0 || b.blockNo > peer.versionLastBlock) {
@@ -1210,10 +1219,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
     blocks = [NSArray arrayWithArray:blocks];
     if (!self.running)
         return;
-    if (peer == self.downloadPeer)
-        self.lastRelayTime = [NSDate timeIntervalSinceReferenceDate];
-    else
-        return;
+    if (peer != self.downloadPeer) return;
 
     [self.q addOperationWithBlock:^{
         if (!self.running || peer != self.downloadPeer) return;
@@ -1238,6 +1244,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
             return [self registerMatchesInBlock:b fromPeer:peer];
         }];
         if (relayedCnt > 0) {
+            if (![self.blockChain.lastBlock.blockHash isEqual:oldTip]) self.lastSyncProgress = [NSDate timeIntervalSinceReferenceDate];
             [peer recordAcceptedBlocks:blocks atHeight:self.lastBlockHeight];
             [peer saveVerifiedBlock:self.blockChain.lastBlock];
             DDLogDebug(@"%@:%d relayed block at height %d, false positive rate: %f", peer.host, peer.peerPort, self.lastBlockHeight, self.filterFpRate);

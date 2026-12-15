@@ -26,6 +26,7 @@
 + (instancetype)instance;
 
 - (void)add:(BTTx *)txItem;
+- (BOOL)saveTransaction:(BTTx *)txItem;
 
 - (void)addTxs:(NSArray *)txs;
 
@@ -46,6 +47,7 @@
 - (NSArray *)getInAddresses:(BTTx *)tx;
 
 - (void)confirmTx:(NSArray *)txHashes withBlockNo:(int)blockNo;
+- (BOOL)confirmTx:(NSArray *)txHashes withBlockNo:(int)blockNo inDatabase:(FMDatabase *)db;
 
 - (void)unConfirmTxByBlockNo:(int)blockNo;
 

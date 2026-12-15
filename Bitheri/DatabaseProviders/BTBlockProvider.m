@@ -17,6 +17,7 @@
 //  limitations under the License.
 
 #import "BTBlockProvider.h"
+#import "BTTxProvider.h"
 #import "BTDatabaseManager.h"
 #import "NSString+Base58.h"
 #import "BTSettings.h"
@@ -200,7 +201,7 @@
 - (void)addBlock:(BTBlock *)block {
     [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
         if (![self blockExists:block.blockHash db:db]) {
-            [self addBlock:block db:db];
+            [self addBlock:block db:db onlyIfEmpty:NO];
         }
     }];
 }
@@ -215,7 +216,7 @@
         }
         [db beginTransaction];
         for (BTBlock *block in addBlocks) {
-            [self addBlock:block db:db];
+            [self addBlock:block db:db onlyIfEmpty:NO];
         }
         [db commit];
     }];
@@ -228,13 +229,48 @@
     }];
 }
 
-- (void)addBlock:(BTBlock *)block db:(FMDatabase *)db {
+- (BOOL)insertInitialBlock:(BTBlock *)block {
+    __block BOOL saved = NO;
+    [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
+        saved = [self addBlock:block db:db onlyIfEmpty:YES];
+    }];
+    return saved;
+}
+
+- (BOOL)addBlock:(BTBlock *)block db:(FMDatabase *)db onlyIfEmpty:(BOOL)onlyIfEmpty {
     NSString *sql = @"insert into blocks(block_no,block_hash,block_root,block_ver,block_bits,block_nonce,block_time"
-            ",block_prev,is_main) values(?,?,?,?,?,?,?,?,?)";
-    [db executeUpdate:sql, @(block.blockNo), [NSString base58WithData:block.blockHash]
+            ",block_prev,is_main) select ?,?,?,?,?,?,?,?,?";
+    if (onlyIfEmpty) sql = [sql stringByAppendingString:@" where not exists (select 1 from blocks)"];
+    return [db executeUpdate:sql, @(block.blockNo), [NSString base58WithData:block.blockHash]
             , [NSString base58WithData:block.blockRoot], @(block.blockVer)
             , @(block.blockBits), @(block.blockNonce)
-            , @(block.blockTime), [NSString base58WithData:block.blockPrev], @(block.isMain)];
+            , @(block.blockTime), [NSString base58WithData:block.blockPrev], @(block.isMain)] && db.changes == 1;
+}
+
+// New blocks and wallet confirmations share the transaction that advances the sync cursor.
+- (BOOL)saveMainChainBlocks:(NSArray *)blocks addingFromIndex:(NSUInteger)index inDatabase:(FMDatabase *)db {
+    if (![db beginTransaction]) return NO;
+    for (NSUInteger i = 0; i < blocks.count; i++) {
+        BTBlock *block = blocks[i];
+        if (i >= index) {
+            if ([self blockExists:block.blockHash db:db]) {
+                if (![db executeUpdate:@"update blocks set is_main=1 where block_hash=? and block_no=?",
+                        [NSString base58WithData:block.blockHash], @(block.blockNo)] || db.changes != 1) break;
+            } else if (![self addBlock:block db:db onlyIfEmpty:NO]) break;
+        }
+        if (block.totalTransactions && ![[BTTxProvider instance] confirmTx:block.txHashes withBlockNo:block.blockNo inDatabase:db]) break;
+        if (i + 1 == blocks.count && [db commit]) return YES;
+    }
+    [db rollback];
+    return NO;
+}
+
+- (BOOL)saveMainChainBlocks:(NSArray *)blocks addingFromIndex:(NSUInteger)index {
+    __block BOOL saved = NO;
+    [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
+        saved = [self saveMainChainBlocks:blocks addingFromIndex:index inDatabase:db];
+    }];
+    return saved;
 }
 
 - (void)removeBlock:(NSData *)blockHash; {
@@ -242,6 +278,32 @@
         NSString *sql = @"delete from blocks where block_hash=?";
         [db executeUpdate:sql, [NSString base58WithData:blockHash]];
     }];
+}
+
+// The header suffix and its transaction confirmations must move together on a reorg.
+- (BOOL)rollbackForkFrom:(BTBlock *)tip to:(BTBlock *)ancestor inDatabase:(FMDatabase *)db {
+    if (![db beginTransaction]) return NO;
+    FMResultSet *rs = [db executeQuery:@"select block_hash from blocks where is_main=1 order by block_no desc limit 1"];
+    BOOL sameTip = [rs next] && [[rs stringForColumnIndex:0] isEqual:[NSString base58WithData:tip.blockHash]];
+    [rs close];
+    rs = [db executeQuery:@"select 1 from blocks where is_main=1 and block_no=? and block_hash=?",
+          @(ancestor.blockNo), [NSString base58WithData:ancestor.blockHash]];
+    BOOL sameAncestor = [rs next];
+    [rs close];
+    if (sameTip && sameAncestor && tip.blockNo > ancestor.blockNo &&
+        [db executeUpdate:@"update txs set block_no=null where block_no in "
+                           "(select block_no from blocks where is_main=1 and block_no>?)", @(ancestor.blockNo)] &&
+        [db executeUpdate:@"delete from blocks where block_no>?", @(ancestor.blockNo)] && [db commit]) return YES;
+    [db rollback];
+    return NO;
+}
+
+- (BOOL)rollbackForkFrom:(BTBlock *)tip to:(BTBlock *)ancestor {
+    __block BOOL success = NO;
+    [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
+        success = [self rollbackForkFrom:tip to:ancestor inDatabase:db];
+    }];
+    return success;
 }
 
 - (void)cleanOldBlock; {

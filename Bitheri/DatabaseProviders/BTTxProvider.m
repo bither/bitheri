@@ -308,110 +308,115 @@
 }
 
 
-- (void)add:(BTTx *)txItem; {
-    // need update out\'s status in this.
-    // need maintain relation table addresses_txs
+- (void)add:(BTTx *)txItem {
+    [self saveTransaction:txItem];
+}
+
+- (BOOL)saveTransaction:(BTTx *)txItem {
+    __block BOOL saved = NO;
     [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
-        // insert tx record
-        [db beginTransaction];
-//        NSSet *addressSet = [[BTHDAccountAddressProvider instance] getBelongHDAccountAddressesFromDb:db addressList:[txItem getOutAddressList]];
-//        for (BTOut *out in txItem.outs) {
-//            if ([addressSet containsObject:out.outAddress]) {
-//                out.hdAccountId = [[[BTAddressManager instance] hdAccount] getHDAccountId];
-//            } else {
-//                out.hdAccountId = -1;
-//            }
-//        }
-        NSNumber *blockNo = nil;
-        if (txItem.blockNo != TX_UNCONFIRMED) {
-            blockNo = @(txItem.blockNo);
-        }
-        NSString *sql = @"insert or ignore into txs(block_no, tx_hash, source, tx_ver, tx_locktime, tx_time) values(?,?,?,?,?,?)";
-        bool success = [db executeUpdate:sql, blockNo, [NSString base58WithData:txItem.txHash]
-                , @(txItem.source), @(txItem.txVer), @(txItem.txLockTime), @(txItem.txTime)];
-        // query in's prev out, get addresses and txs.
-        // update prev out\'s status to spend
-        // todo: need consider the coin base's condition in later
-        NSMutableArray *addressesTxsRels = [NSMutableArray new];
-        for (BTIn *inItem in txItem.ins) {
-            sql = @"select out_address from outs where tx_hash=? and out_sn=?";
-            FMResultSet *rs = [db executeQuery:sql, [NSString base58WithData:inItem.prevTxHash]
-                    , @(inItem.prevOutSn)];
-            while ([rs next]) {
-                if (![rs columnIsNull:@"out_address"]) {
-                    [addressesTxsRels addObject:@[[rs stringForColumn:@"out_address"], txItem.txHash]];
-                }
-            }
-            [rs close];
-            sql = @"insert or ignore into ins(tx_hash,in_sn,prev_tx_hash,prev_out_sn,in_signature,in_sequence) values(?,?,?,?,?,?)";
-            NSString *inSignature = nil;
-            if (inItem.inSignature != (id) [NSNull null]) {
-                inSignature = [NSString base58WithData:inItem.inSignature];
-            }
-            success = [db executeUpdate:sql, [NSString base58WithData:inItem.txHash]
-                    , @(inItem.inSn), [NSString base58WithData:inItem.prevTxHash]
-                    , @(inItem.prevOutSn), inSignature, @(inItem.inSequence)];
-            sql = @"update outs set out_status=? where tx_hash=? and out_sn=?";
-            success = [db executeUpdate:sql, @(spent)
-                    , [NSString base58WithData:inItem.prevTxHash], @(inItem.prevOutSn)];
-        }
-
-        // insert outs and get the out\'s addresses
-        for (BTOut *outItem in txItem.outs) {
-            sql = @"insert or replace into outs(tx_hash,out_sn,out_script,out_value,out_status,out_address,hd_account_id) values(?,?,?,?,?,?,?)";
-            NSNumber *hdAccountId = nil;
-            if (outItem.hdAccountId > -1) {
-                hdAccountId = @(outItem.hdAccountId);
-            }
-            success = [db executeUpdate:sql, [NSString base58WithData:outItem.txHash]
-                    , @(outItem.outSn), [NSString base58WithData:outItem.outScript]
-                    , @(outItem.outValue), @(outItem.outStatus)
-                    , outItem.outAddress, hdAccountId];
-            if (outItem.outAddress != nil) {
-                [addressesTxsRels addObject:@[outItem.outAddress, txItem.txHash]];
-            }
-
-
-            if (outItem.hdAccountId > -1) {
-                // update hd account address 's issued
-                FMResultSet *rs = [db executeQuery:@"select hd_account_id,path_type,address_index "
-                                                           " from hd_account_addresses where address=?", outItem.outAddress];
-                int tmpHDAccountId = -1;
-                int tmpPathType = 0;
-                int tmpAddressIndex = 0;
-                if ([rs next]) {
-                    tmpHDAccountId = [rs intForColumnIndex:0];
-                    tmpPathType = [rs intForColumnIndex:1];
-                    tmpAddressIndex = [rs intForColumnIndex:2];
-                }
-                [rs close];
-                if (tmpHDAccountId > 0) {
-                    [db executeUpdate:@"update hd_account_addresses set is_issued=? "
-                                              " where hd_account_id=? and path_type=? and address_index<=?"
-                            , @(1), @(tmpHDAccountId), @(tmpPathType), @(tmpAddressIndex)];
-                }
-            }
-
-            sql = @"select tx_hash from ins where prev_tx_hash=? and prev_out_sn=?";
-            FMResultSet *rs = [db executeQuery:sql, [NSString base58WithData:txItem.txHash]
-                    , @(outItem.outSn)];
-            if ([rs next]) {
-                if (outItem.outAddress != nil) {
-                    [addressesTxsRels addObject:@[outItem.outAddress, [[rs stringForColumn:@"tx_hash"] base58ToData]]];
-                }
-                sql = @"update outs set out_status=? where tx_hash=? and out_sn=?";
-                success = [db executeUpdate:sql, @(spent), [NSString base58WithData:txItem.txHash], @(outItem.outSn)];
-            }
-            [rs close];
-        }
-
-        for (NSArray *array in addressesTxsRels) {
-            sql = @"insert or ignore into addresses_txs(address, tx_hash) values(?,?)";
-            [db executeUpdate:sql, array[0], [NSString base58WithData:array[1]]];
-        }
-
-        [db commit];
+        saved = [self saveTransaction:txItem inDatabase:db];
     }];
+    return saved;
+}
+
+- (BOOL)saveTransaction:(BTTx *)txItem inDatabase:(FMDatabase *)db {
+    if (![db beginTransaction]) return NO;
+    NSError *error = nil;
+    NSNumber *blockNo = nil;
+    if (txItem.blockNo != TX_UNCONFIRMED) {
+        blockNo = @(txItem.blockNo);
+    }
+    NSString *sql = @"insert or ignore into txs(block_no, tx_hash, source, tx_ver, tx_locktime, tx_time) values(?,?,?,?,?,?)";
+    BOOL success = [db executeUpdate:sql, blockNo, [NSString base58WithData:txItem.txHash]
+            , @(txItem.source), @(txItem.txVer), @(txItem.txLockTime), @(txItem.txTime)];
+    // query in's prev out, get addresses and txs.
+    // update prev out\'s status to spend
+    // todo: need consider the coin base's condition in later
+    NSMutableArray *addressesTxsRels = [NSMutableArray new];
+    for (BTIn *inItem in txItem.ins) {
+        sql = @"select out_address from outs where tx_hash=? and out_sn=?";
+        FMResultSet *rs = [db executeQuery:sql, [NSString base58WithData:inItem.prevTxHash]
+                , @(inItem.prevOutSn)];
+        success = success && rs != nil;
+        while ([rs nextWithError:&error]) {
+            if (![rs columnIsNull:@"out_address"]) {
+                [addressesTxsRels addObject:@[[rs stringForColumn:@"out_address"], txItem.txHash]];
+            }
+        }
+        [rs close];
+        sql = @"insert or ignore into ins(tx_hash,in_sn,prev_tx_hash,prev_out_sn,in_signature,in_sequence) values(?,?,?,?,?,?)";
+        NSString *inSignature = nil;
+        if (inItem.inSignature != (id) [NSNull null]) {
+            inSignature = [NSString base58WithData:inItem.inSignature];
+        }
+        success = success && [db executeUpdate:sql, [NSString base58WithData:inItem.txHash]
+                , @(inItem.inSn), [NSString base58WithData:inItem.prevTxHash]
+                , @(inItem.prevOutSn), inSignature, @(inItem.inSequence)];
+        sql = @"update outs set out_status=? where tx_hash=? and out_sn=?";
+        success = success && [db executeUpdate:sql, @(spent)
+                , [NSString base58WithData:inItem.prevTxHash], @(inItem.prevOutSn)];
+    }
+
+    // insert outs and get the out\'s addresses
+    for (BTOut *outItem in txItem.outs) {
+        sql = @"insert or replace into outs(tx_hash,out_sn,out_script,out_value,out_status,out_address,hd_account_id) values(?,?,?,?,?,?,?)";
+        NSNumber *hdAccountId = nil;
+        if (outItem.hdAccountId > -1) {
+            hdAccountId = @(outItem.hdAccountId);
+        }
+        success = success && [db executeUpdate:sql, [NSString base58WithData:outItem.txHash]
+                , @(outItem.outSn), [NSString base58WithData:outItem.outScript]
+                , @(outItem.outValue), @(outItem.outStatus)
+                , outItem.outAddress, hdAccountId];
+        if (outItem.outAddress != nil) {
+            [addressesTxsRels addObject:@[outItem.outAddress, txItem.txHash]];
+        }
+
+
+        if (outItem.hdAccountId > -1) {
+            // update hd account address 's issued
+            FMResultSet *rs = [db executeQuery:@"select hd_account_id,path_type,address_index "
+                                                       " from hd_account_addresses where address=?", outItem.outAddress];
+            int tmpHDAccountId = -1;
+            int tmpPathType = 0;
+            int tmpAddressIndex = 0;
+            success = success && rs != nil;
+            if ([rs nextWithError:&error]) {
+                tmpHDAccountId = [rs intForColumnIndex:0];
+                tmpPathType = [rs intForColumnIndex:1];
+                tmpAddressIndex = [rs intForColumnIndex:2];
+            }
+            [rs close];
+            if (tmpHDAccountId > 0) {
+                success = success && [db executeUpdate:@"update hd_account_addresses set is_issued=? "
+                                          " where hd_account_id=? and path_type=? and address_index<=?"
+                        , @(1), @(tmpHDAccountId), @(tmpPathType), @(tmpAddressIndex)];
+            }
+        }
+
+        sql = @"select tx_hash from ins where prev_tx_hash=? and prev_out_sn=?";
+        FMResultSet *rs = [db executeQuery:sql, [NSString base58WithData:txItem.txHash]
+                , @(outItem.outSn)];
+        success = success && rs != nil;
+        if ([rs nextWithError:&error]) {
+            if (outItem.outAddress != nil) {
+                [addressesTxsRels addObject:@[outItem.outAddress, [[rs stringForColumn:@"tx_hash"] base58ToData]]];
+            }
+            sql = @"update outs set out_status=? where tx_hash=? and out_sn=?";
+            success = success && [db executeUpdate:sql, @(spent), [NSString base58WithData:txItem.txHash], @(outItem.outSn)];
+        }
+        [rs close];
+    }
+
+    for (NSArray *array in addressesTxsRels) {
+        sql = @"insert or ignore into addresses_txs(address, tx_hash) values(?,?)";
+        success = success && [db executeUpdate:sql, array[0], [NSString base58WithData:array[1]]];
+    }
+
+    if (success && !error && [db commit]) return YES;
+    [db rollback];
+    return NO;
 }
 
 - (void)addTxs:(NSArray *)txs; {
@@ -526,14 +531,19 @@
             NSString *thisHash = (NSString *) txHashes[0];
             [txHashes removeObjectAtIndex:0];
             [needRemoveTxHashes addObject:thisHash];
-            [txHashes addObjectsFromArray:[self _getRelayTx:thisHash andDb:db]];
+            NSArray *children = [self _getRelayTx:thisHash andDb:db];
+            if (!children) return;
+            [txHashes addObjectsFromArray:children];
         }
 
-        [db beginTransaction];
+        if (![db beginTransaction]) return;
         for (NSString *each in needRemoveTxHashes) {
-            [self _removeSingleTx:each andDb:db];
+            if (![self _removeSingleTx:each andDb:db]) {
+                [db rollback];
+                return;
+            }
         }
-        [db commit];
+        if (![db commit]) [db rollback];
     }];
 }
 
@@ -541,13 +551,16 @@
     NSString *relayTx = @"select distinct tx_hash from ins where prev_tx_hash=?";
     FMResultSet *rs = [db executeQuery:relayTx, txHash];
     NSMutableArray *relayTxHashes = [NSMutableArray new];
-    while ([rs next]) {
+    if (!rs) return nil;
+    NSError *error = nil;
+    while ([rs nextWithError:&error]) {
         [relayTxHashes addObject:[rs stringForColumn:@"tx_hash"]];
     }
-    return relayTxHashes;
+    [rs close];
+    return error ? nil : relayTxHashes;
 }
 
-- (void)_removeSingleTx:(NSString *)tx andDb:(FMDatabase *)db; {
+- (BOOL)_removeSingleTx:(NSString *)tx andDb:(FMDatabase *)db; {
     NSString *deleteTx = @"delete from txs where tx_hash=?";
     NSString *deleteIn = @"delete from ins where tx_hash=?";
     NSString *deleteOut = @"delete from outs where tx_hash=?";
@@ -557,27 +570,26 @@
     NSString *existOtherIn = @"select count(0) cnt from ins where prev_tx_hash=? and prev_out_sn=?";
     NSString *updatePrevOut = @"update outs set out_status=? where tx_hash=? and out_sn=?";
     FMResultSet *rs = [db executeQuery:inSql, tx];
+    if (!rs) return NO;
+    NSError *error = nil;
     NSMutableArray *needUpdateOuts = [NSMutableArray new];
-    while ([rs next]) {
+    while ([rs nextWithError:&error]) {
         NSString *prev_tx_hash = [rs stringForColumn:@"prev_tx_hash"];
         NSNumber *prev_out_sn = @([rs intForColumn:@"prev_out_sn"]);
         [needUpdateOuts addObject:@[prev_tx_hash, prev_out_sn]];
     }
     [rs close];
 
-    [db executeUpdate:deleteAddressesTx, tx];
-    [db executeUpdate:deleteOut, tx];
-    [db executeUpdate:deleteIn, tx];
-    [db executeUpdate:deleteTx, tx];
+    if (error || ![db executeUpdate:deleteAddressesTx, tx] || ![db executeUpdate:deleteOut, tx] ||
+        ![db executeUpdate:deleteIn, tx] || ![db executeUpdate:deleteTx, tx]) return NO;
     for (NSArray *array in needUpdateOuts) {
         rs = [db executeQuery:existOtherIn, array[0], array[1]];
-        while ([rs next]) {
-            if ([rs intForColumn:@"cnt"] == 0) {
-                [db executeUpdate:updatePrevOut, @(unspent), array[0], array[1]];
-            }
-        }
+        BOOL read = [rs next];
+        BOOL unspentOutput = read && [rs intForColumn:@"cnt"] == 0;
         [rs close];
+        if (!read || (unspentOutput && ![db executeUpdate:updatePrevOut, @(unspent), array[0], array[1]])) return NO;
     }
+    return YES;
 }
 
 - (bool)isTxDoubleSpendWithConfirmedTx:(BTTx *)tx; {
@@ -601,22 +613,26 @@
     return result;
 }
 
-- (NSArray *)getInAddresses:(BTTx *)tx; {
-    __block NSMutableArray *inAddresses = [NSMutableArray new];
+- (NSArray *)getInAddresses:(BTTx *)tx {
+    __block NSArray *addresses = nil;
     [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
-        NSString *sql = @"select out_address from outs where tx_hash=? and out_sn=?";
-        FMResultSet *rs = nil;
-        for (BTIn *inItem in tx.ins) {
-            rs = [db executeQuery:sql, [NSString base58WithData:inItem.prevTxHash], @(inItem.prevOutSn)];
-            if ([rs next]) {
-                if (![rs columnIndexIsNull:0]) {
-                    [inAddresses addObject:[rs stringForColumnIndex:0]];
-                }
-            }
-            [rs close];
-        }
+        addresses = [self getInAddresses:tx inDatabase:db];
     }];
-    return inAddresses;
+    return addresses;
+}
+
+- (NSArray *)getInAddresses:(BTTx *)tx inDatabase:(FMDatabase *)db {
+    NSMutableArray *found = [NSMutableArray array];
+    for (BTIn *input in tx.ins) {
+        FMResultSet *rs = [db executeQuery:@"select out_address from outs where tx_hash=? and out_sn=?",
+                           [NSString base58WithData:input.prevTxHash], @(input.prevOutSn)];
+        if (!rs) return nil;
+        NSError *error = nil;
+        if ([rs nextWithError:&error] && ![rs columnIndexIsNull:0]) [found addObject:[rs stringForColumnIndex:0]];
+        [rs close];
+        if (error) return nil;
+    }
+    return found;
 }
 
 - (bool)isAddress:(NSString *)address containsTx:(BTTx *)txItem; {
@@ -666,62 +682,47 @@
     return result;
 }
 
-- (void)confirmTx:(NSArray *)txHashes withBlockNo:(int)blockNo; {
-    if (blockNo == TX_UNCONFIRMED)
-        return;
-
+- (void)confirmTx:(NSArray *)txHashes withBlockNo:(int)blockNo {
+    if (blockNo == TX_UNCONFIRMED) return;
     [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
-        [db beginTransaction];
-        NSString *sql = @"update txs set block_no=? where tx_hash=?";
-        NSString *existSql = @"select count(0) from txs where block_no=? and tx_hash=?";
-        NSString *doubleSpendSql = @"select a.tx_hash from ins a, ins b where a.prev_tx_hash=b.prev_tx_hash "
-                "and a.prev_out_sn=b.prev_out_sn and a.tx_hash<>b.tx_hash and b.tx_hash=?";
-        NSString *blockTimeSql = @"select block_time from blocks where block_no=?";
-        NSString *updateTxTimeThatMoreThanBlockTime = @"update txs set tx_time=? where block_no=? and tx_time>?";
-        for (NSData *txHash in txHashes) {
-            FMResultSet *rs = [db executeQuery:existSql
-                    , @(blockNo), [NSString base58WithData:txHash]];
-            if ([rs next]) {
-                int cnt = [rs intForColumnIndex:0];
-                [rs close];
-                if (cnt > 0) {
-                    // tx 's block no do not need change.
-                    continue;
-                }
-            } else {
-                [rs close];
-            }
-            [db executeUpdate:sql, @(blockNo), [NSString base58WithData:txHash]];
-            // deal with double spend tx
-            rs = [db executeQuery:doubleSpendSql, [NSString base58WithData:txHash]];
-            NSMutableArray *txHashes1 = [NSMutableArray new];
-            while ([rs next]) {
-                [txHashes1 addObject:[rs stringForColumn:@"tx_hash"]];
-            }
-            [rs close];
-
-            NSMutableSet *needRemoveTxHashes = [NSMutableSet new];
-            while ([txHashes1 count] > 0) {
-                NSString *thisHash = (NSString *) txHashes1[0];
-                [txHashes1 removeObjectAtIndex:0];
-                [needRemoveTxHashes addObject:thisHash];
-                [txHashes1 addObjectsFromArray:[self _getRelayTx:thisHash andDb:db]];
-            }
-            for (NSString *each in needRemoveTxHashes) {
-                [self _removeSingleTx:each andDb:db];
-            }
-        }
-        FMResultSet *blockTimeRS = [db executeQuery:blockTimeSql, @(blockNo)];
-        if ([blockTimeRS next]) {
-            uint blockTime = (uint) [blockTimeRS intForColumn:@"block_time"];
-            [blockTimeRS close];
-            [db executeUpdate:updateTxTimeThatMoreThanBlockTime, @(blockTime), @(blockNo), @(blockTime)];
-        } else {
-            [blockTimeRS close];
-        }
-
-        [db commit];
+        if (![db beginTransaction]) return;
+        if (![self confirmTx:txHashes withBlockNo:blockNo inDatabase:db] || ![db commit]) [db rollback];
     }];
+}
+
+- (BOOL)confirmTx:(NSArray *)txHashes withBlockNo:(int)blockNo inDatabase:(FMDatabase *)db {
+    NSString *conflicts = @"select a.tx_hash from ins a, ins b where a.prev_tx_hash=b.prev_tx_hash "
+                           "and a.prev_out_sn=b.prev_out_sn and a.tx_hash<>b.tx_hash and b.tx_hash=?";
+    for (NSData *txHash in txHashes) {
+        NSString *hash = [NSString base58WithData:txHash];
+        if (![db executeUpdate:@"update txs set block_no=? where tx_hash=? and block_no is not ?",
+                @(blockNo), hash, @(blockNo)]) return NO;
+        if (!db.changes) continue;
+
+        FMResultSet *rs = [db executeQuery:conflicts, hash];
+        if (!rs) return NO;
+        NSMutableArray *pending = [NSMutableArray array];
+        NSError *error = nil;
+        while ([rs nextWithError:&error]) [pending addObject:[rs stringForColumnIndex:0]];
+        [rs close];
+        if (error) return NO;
+        NSMutableSet *toRemove = [NSMutableSet set];
+        while (pending.count) {
+            NSString *conflict = pending.lastObject;
+            [pending removeLastObject];
+            if ([toRemove containsObject:conflict]) continue;
+            [toRemove addObject:conflict];
+            NSArray *children = [self _getRelayTx:conflict andDb:db];
+            if (!children) return NO;
+            [pending addObjectsFromArray:children];
+        }
+        for (NSString *conflict in toRemove) {
+            if (![self _removeSingleTx:conflict andDb:db]) return NO;
+        }
+    }
+    return [db executeUpdate:@"update txs set tx_time=(select block_time from blocks where block_no=? and is_main=1) "
+                             "where block_no=? and tx_time>(select block_time from blocks where block_no=? and is_main=1)",
+                             @(blockNo), @(blockNo), @(blockNo)];
 }
 
 - (void)unConfirmTxByBlockNo:(int)blockNo; {

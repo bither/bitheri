@@ -25,6 +25,7 @@
 @interface BTBlockChain ()
 
 @property(nonatomic, strong) BTBlock *lastOrphan;
+@property(nonatomic) BOOL cleanedOldBlocks;
 
 @end
 
@@ -43,7 +44,6 @@
 - (instancetype)init {
     if (!(self = [super init])) return nil;
 
-    [[BTBlockProvider instance] cleanOldBlock];
     _singleBlocks = [NSMutableDictionary new];
 
     _lastBlock = [[BTBlockProvider instance] getLastBlock];
@@ -101,10 +101,6 @@
     [[BTBlockProvider instance] addBlock:block];
 }
 
-- (void)addBlocks:(NSArray *)blocks {
-    [[BTBlockProvider instance] addBlocks:blocks];
-}
-
 - (BOOL)isExist:(NSData *)blockHash; {
     return [[BTBlockProvider instance] isExist:blockHash];
 }
@@ -125,25 +121,15 @@
     return [[BTBlockProvider instance] getBlockCount];
 }
 
-- (NSTimeInterval)getTransactionTime:(BTBlock *)block; {
-    NSTimeInterval transitionTime = 0;
-    // hit a difficulty transition, find previous transition time
-    if ((block.blockNo % BLOCK_DIFFICULTY_INTERVAL) == 0) {
-        BTBlock *b = block;
-        for (uint32_t i = 0; b && i < BLOCK_DIFFICULTY_INTERVAL; i++) {
-            b = [self getBlock:b.blockPrev];
-        }
-        transitionTime = b.blockTime;
+- (NSTimeInterval)transitionTimeForBlock:(BTBlock *)block inBatch:(NSArray *)batch index:(NSUInteger)index {
+    if (block.blockNo % BLOCK_DIFFICULTY_INTERVAL != 0) return 0;
+    if (index >= BLOCK_DIFFICULTY_INTERVAL) return [batch[index - BLOCK_DIFFICULTY_INTERVAL] blockTime];
+    // The first block links to persisted history. Later blocks in this batch are still in memory.
+    BTBlock *ancestor = index ? batch[0] : block;
+    for (NSUInteger i = index; ancestor && i < BLOCK_DIFFICULTY_INTERVAL; i++) {
+        ancestor = [self getBlock:ancestor.blockPrev];
     }
-    return transitionTime;
-}
-
-- (BOOL)inMainChain:(BTBlock *)block; {
-    BTBlock *b = [self lastBlock];
-    while (b && b.blockNo > block.blockNo) {
-        b = [self getBlock:b.blockPrev];
-    }
-    return [b.blockHash isEqual:block.blockHash];
+    return ancestor.blockTime;
 }
 
 - (BTBlock *)getSameParent:(BTBlock *)block1 with:(BTBlock *)block2; {
@@ -158,20 +144,27 @@
     return b;
 }
 
-- (void)addSPVBlock:(BTBlock *)block; {
-    // only none block need add spv block
-    if ([self getBlockCount] == 0) {
-        block.isMain = YES;
-        [self addBlock:block];
-        _lastBlock = block;
-    }
-}
-
-- (void)extendMainChain:(BTBlock *)block; {
-    if ([block.blockPrev isEqualToData:self.lastBlock.blockHash]) {
-        block.isMain = YES;
-        [self addBlock:block];
-        _lastBlock = block;
+- (BOOL)addSPVBlock:(BTBlock *)block {
+    if (!block || block.blockPrev.length != 32 || block.blockRoot.length != 32 ||
+        block.blockNo % BLOCK_DIFFICULTY_INTERVAL != 0) return NO;
+    BTBlock *seed = [BTBlock blockWithMessage:block.toDataWithHash];
+    if (![seed.blockHash isEqual:block.blockHash]) return NO;
+#if !BITCOIN_TESTNET
+    if (block.blockNo != BTC_HEADER_CHECKPOINT_HEIGHT || ![seed.blockHash isEqual:BTC_HEADER_CHECKPOINT_HASH]) return NO;
+#endif
+    seed.blockNo = block.blockNo;
+    seed.isMain = YES;
+    @synchronized (self) {
+        BTBlockProvider *provider = [BTBlockProvider instance];
+        if ([provider insertInitialBlock:seed]) {
+            _lastBlock = seed;
+            return YES;
+        }
+        // A previous launch may have committed the seed before setting the completion flag.
+        BTBlock *stored = [provider getMainChainBlock:seed.blockHash];
+        if (!stored || stored.blockNo != seed.blockNo || ![stored.toDataWithHash isEqual:seed.toDataWithHash]) return NO;
+        if (!self.lastBlock) _lastBlock = [provider getLastBlock];
+        return self.lastBlock != nil;
     }
 }
 
@@ -205,6 +198,18 @@
 }
 
 - (void)relayedBlock:(BTBlock *)block withCallback:(void (^)(BTBlock *b, BOOL isConfirm))callback {
+    [self relayedBlock:block registerMatches:nil withResult:^(BTBlock *b, NSInteger result) {
+        callback(b, result > 0);
+    }];
+}
+
+- (void)relayedBlock:(BTBlock *)block registerMatches:(BOOL (^)(BTBlock *block))registerMatches
+          withResult:(void (^)(BTBlock *block, NSInteger result))callback {
+    if ([block.blockPrev isEqual:self.lastBlock.blockHash] || [self getBlock:block.blockHash].isMain) {
+        int result = [self relayedBlocks:@[block] registerMatches:registerMatches];
+        callback(block, result);
+        return;
+    }
     BTBlock *prev = [self getBlock:block.blockPrev];
 
     if (!prev) {
@@ -223,7 +228,7 @@
     }
 
     block.blockNo = prev.blockNo + 1;
-    NSTimeInterval transitionTime = [self getTransactionTime:block];
+    NSTimeInterval transitionTime = [self transitionTimeForBlock:block inBatch:nil index:0];
 
     // verify block difficulty
     if (![block verifyDifficultyFromPreviousBlock:prev andTransitionTime:transitionTime]) {
@@ -231,36 +236,25 @@
         return;
     }
 
-    if ([block.blockPrev isEqual:self.lastBlock.blockHash]) {
-        // new block extends main chain
-        [self extendMainChain:block];
-        callback(block, YES);
+    // new block is on a fork
+    if (block.blockNo <= BITCOIN_REFERENCE_BLOCK_HEIGHT) { // fork is older than the most recent checkpoint
+        DDLogDebug(@"ignoring block on fork older than most recent checkpoint, fork height: %d, blockHash: %@",
+                block.blockNo, block.blockHash);
+        return;
     }
-    else if ([self inMainChain:block]) {
-        // we already have the block (or at least the header)
-        callback(block, YES);
+
+    // special case, if a new block is mined while we're rescaning the chain, mark as orphan til we're caught up
+    if (block.blockNo <= self.lastBlock.blockNo) {
+        [self addOrphan:block];
+        return;
     }
-    else {
-        // new block is on a fork
-        if (block.blockNo <= BITCOIN_REFERENCE_BLOCK_HEIGHT) { // fork is older than the most recent checkpoint
-            DDLogDebug(@"ignoring block on fork older than most recent checkpoint, fork height: %d, blockHash: %@",
-                    block.blockNo, block.blockHash);
-            return;
-        }
 
-        // special case, if a new block is mined while we're rescaning the chain, mark as orphan til we're caught up
-        if (block.blockNo <= self.lastBlock.blockNo) {
-            [self addOrphan:block];
-            return;
-        }
-
-        DDLogDebug(@"chain fork to height %d", block.blockNo);
-        // if fork is shorter than main chain, ingore it for now
-        if (block.blockNo > self.lastBlock.blockNo) {
-            BTBlock *b = [self getSameParent:block with:self.lastBlock];
-            DDLogDebug(@"reorganizing chain from height %d, new height is %d", b.blockNo, block.blockNo);
-            [self rollbackBlock:b.blockNo];
-        }
+    DDLogDebug(@"chain fork to height %d", block.blockNo);
+    // if fork is shorter than main chain, ingore it for now
+    if (block.blockNo > self.lastBlock.blockNo) {
+        BTBlock *b = [self getSameParent:block with:self.lastBlock];
+        DDLogDebug(@"reorganizing chain from height %d, new height is %d", b.blockNo, block.blockNo);
+        [self rollbackBlock:b.blockNo];
     }
 }
 
@@ -268,6 +262,7 @@
     if (blocks.count == 0)
         return 0;
     NSMutableArray *blocksToAdd = [NSMutableArray new];
+    NSUInteger knownCount = 0;
     BTBlock *prev = self.lastBlock;
     if (prev == nil)
         return 0;
@@ -275,6 +270,10 @@
         BTBlock *block = blocks[i];
         if (![block.blockPrev isEqualToData:prev.blockHash]) {
             BTBlock *alreadyIn = [self getBlock:block.blockHash];
+            if (alreadyIn.isMain) {
+                knownCount++;
+                continue;
+            }
             if (alreadyIn == nil) {
                 continue;
             } else {
@@ -283,7 +282,7 @@
             }
         }
         block.blockNo = prev.blockNo + 1;
-        NSTimeInterval transitionTime = [self getTransactionTime:block];
+        NSTimeInterval transitionTime = [self transitionTimeForBlock:block inBatch:blocksToAdd index:blocksToAdd.count];
         if (![block verifyDifficultyFromPreviousBlock:prev andTransitionTime:transitionTime]) {
             break;
         }
@@ -294,66 +293,57 @@
     }
 
     if (blocksToAdd.count > 0) {
-        [self addBlocks:blocksToAdd];
+        if (![self saveMainChainBlocks:blocksToAdd addingFromIndex:0]) return -1;
         _lastBlock = blocksToAdd[blocksToAdd.count - 1];
     }
-    return blocksToAdd.count;
+    return (int)(knownCount + blocksToAdd.count);
 }
 
 - (int)relayedBlocks:(NSArray *)blocks; {
-    if (blocks.count == 0) {
-        return 0;
-    }
+    int count = [self relayedBlocks:blocks registerMatches:nil];
+    return MAX(0, count);
+}
+
+- (int)relayedBlocks:(NSArray *)blocks registerMatches:(BOOL (^)(BTBlock *block))registerMatches {
+    BTBlock *tip = self.lastBlock;
+    if (!tip || !blocks.count) return 0;
     BTBlock *prev = nil;
-    BTBlock *first = blocks[0];
-    uint32_t rollbackBlockNo = 0;
-    if ([first.blockPrev isEqualToData:self.lastBlock.blockHash]) {
-        prev = self.lastBlock;
-    } else if ([self getMainChainBlock:first.blockPrev] != nil) {
-        prev = [self getSameParent:self.lastBlock with:first];
-        rollbackBlockNo = prev.blockNo;
-    }
-    if (prev == nil)
-        return 0;
-    // check blocks
-    BOOL valid = YES;
-    for (BTBlock *block in blocks) {
-        if (![block.blockPrev isEqualToData:prev.blockHash]) {
-            valid = NO;
-            break;
+    NSUInteger knownCount = 0;
+    for (NSUInteger i = 0; i < blocks.count; i++) {
+        BTBlock *block = blocks[i];
+        if (prev && ![block.blockPrev isEqual:prev.blockHash]) return 0;
+        if (i == knownCount && ![block.blockPrev isEqual:tip.blockHash]) {
+            BTBlock *known = [self getBlock:block.blockHash];
+            if (!known.isMain || known.blockNo > tip.blockNo) return 0;
+            block.blockNo = known.blockNo;
+            knownCount++;
+        } else {
+            BTBlock *parent = prev ?: tip;
+            block.blockNo = parent.blockNo + 1;
+            NSTimeInterval time = [self transitionTimeForBlock:block inBatch:blocks index:i];
+            if (![block verifyDifficultyFromPreviousBlock:parent andTransitionTime:time]) return 0;
         }
-        block.blockNo = prev.blockNo + 1;
-//        NSTimeInterval transitionTime = [self getTransactionTime:block];
-        NSTimeInterval transitionTime = 0;
-        // hit a difficulty transition, find previous transition time
-        if ((block.blockNo % BLOCK_DIFFICULTY_INTERVAL) == 0) {
-            BTBlock *b = first;
-            for (uint32_t i = 0; b && i < BLOCK_DIFFICULTY_INTERVAL - block.blockNo + first.blockNo; i++) {
-                b = [self getBlock:b.blockPrev];
-            }
-            transitionTime = b.blockTime;
-        }
-
-        if (![block verifyDifficultyFromPreviousBlock:prev andTransitionTime:transitionTime]) {
-            valid = NO;
-            break;
-        }
-
         block.isMain = YES;
         prev = block;
     }
-    if (valid) {
-        if (rollbackBlockNo > 0)
-            [self rollbackBlock:rollbackBlockNo];
-        [self addBlocks:blocks];
-        for (BTBlock *block in blocks) {
-            [[BTTxProvider instance] confirmTx:block.txHashes withBlockNo:block.blockNo];
-        }
-        _lastBlock = blocks[blocks.count - 1];
-        return blocks.count;
-    } else {
-        return 0;
+    // Validate the whole batch before registering transactions or advancing the stored tip.
+    for (BTBlock *block in blocks) {
+        if (registerMatches && !registerMatches(block)) return -1;
     }
+    if (![self saveMainChainBlocks:blocks addingFromIndex:knownCount]) return -1;
+    if (knownCount < blocks.count) _lastBlock = blocks.lastObject;
+    return (int)blocks.count;
+}
+
+- (BOOL)saveMainChainBlocks:(NSArray *)blocks addingFromIndex:(NSUInteger)index {
+    BTBlockProvider *provider = [BTBlockProvider instance];
+    BOOL saved = [provider saveMainChainBlocks:blocks addingFromIndex:index];
+    // Opening a restored wallet must not prune its history before the tip is verified.
+    if (saved && !self.cleanedOldBlocks) {
+        [provider cleanOldBlock];
+        self.cleanedOldBlocks = YES;
+    }
+    return saved;
 }
 
 - (NSArray *)blockLocatorArray {
@@ -375,6 +365,16 @@
     [locators addObject:GENESIS_BLOCK_HASH];
 
     return locators;
+}
+
+- (BOOL)rollbackForkFrom:(BTBlock *)tip to:(BTBlock *)ancestor {
+    if (!tip || !ancestor || ![self.lastBlock.blockHash isEqual:tip.blockHash] ||
+        tip.blockNo <= ancestor.blockNo || tip.blockNo - ancestor.blockNo >= BLOCK_DIFFICULTY_INTERVAL) return NO;
+    if (![[BTBlockProvider instance] rollbackForkFrom:tip to:ancestor]) return NO;
+    _lastBlock = ancestor;
+    self.lastOrphan = nil;
+    [self.singleBlocks removeAllObjects];
+    return YES;
 }
 
 - (BOOL)rollbackBlock:(uint32_t)blockNo; {

@@ -58,6 +58,7 @@
 		D61D044677DB5502A4D3E2EE /* BTScript.m in Sources */ = {isa = PBXBuildFile; fileRef = D61D09477CB9EC34335869FA /* BTScript.m */; };
 		D61D044A9227BA831FEAA6B9 /* BTBloomFilterTest.m in Sources */ = {isa = PBXBuildFile; fileRef = D61D0D74C1D4A51BC1A4147C /* BTBloomFilterTest.m */; };
 		D61D045042B58F1554DCB664 /* BTPeerTest.m in Sources */ = {isa = PBXBuildFile; fileRef = D61D015C8A7EC662AA9AE7D2 /* BTPeerTest.m */; };
+		D8CF7564D9D74D178B847431 /* BTMainnetSyncTests.m in Sources */ = {isa = PBXBuildFile; fileRef = B8856C4531AF4D44A280B5AB /* BTMainnetSyncTests.m */; };
 		D61D045B8F32A70F4B17EC05 /* BTKey+BIP38.m in Sources */ = {isa = PBXBuildFile; fileRef = D61D076EF1A89E13E45358DA /* BTKey+BIP38.m */; };
 		D61D04F79FCDAC9A9FD240C9 /* NSDataHashTest.m in Sources */ = {isa = PBXBuildFile; fileRef = D61D06CE3023E11A9D39BDB5 /* NSDataHashTest.m */; };
 		D61D05E618C82A5FE35F12A9 /* BTTxBuilder.m in Sources */ = {isa = PBXBuildFile; fileRef = D61D0291DF871A90E113C939 /* BTTxBuilder.m */; };
@@ -233,6 +234,7 @@
 		D61D01512D206926CB5971FF /* BTHDAccountProvider.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = BTHDAccountProvider.m; sourceTree = "<group>"; };
 		D61D015C0C2353B7CEC8A469 /* BTBlock.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = BTBlock.h; sourceTree = "<group>"; };
 		D61D015C8A7EC662AA9AE7D2 /* BTPeerTest.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = BTPeerTest.m; sourceTree = "<group>"; };
+		B8856C4531AF4D44A280B5AB /* BTMainnetSyncTests.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = BTMainnetSyncTests.m; sourceTree = "<group>"; };
 		D61D01927FA94CD5A414DA09 /* BTScriptBuilder.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = BTScriptBuilder.h; sourceTree = "<group>"; };
 		D61D01BF73E34E6E6C2ED9B3 /* BTCompressingLogFileManager.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = BTCompressingLogFileManager.m; sourceTree = "<group>"; };
 		D61D01CB510F3BD1C6350C3F /* BTTestHelper.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = BTTestHelper.m; sourceTree = "<group>"; };
@@ -587,6 +589,7 @@
 				D61D00CBB6E0D8F1874535E2 /* BTAddressTest.m */,
 				D61D07872C65542A38C3A3FC /* BTBlockTests.m */,
 				D61D015C8A7EC662AA9AE7D2 /* BTPeerTest.m */,
+				B8856C4531AF4D44A280B5AB /* BTMainnetSyncTests.m */,
 				D61D092701C507270AE4EAC6 /* BTPeerManagerTest.m */,
 				D61D0D74C1D4A51BC1A4147C /* BTBloomFilterTest.m */,
 				DAC2DC001953D9C400C67B0B /* BTTxTest.m */,
@@ -1004,6 +1007,7 @@
 				0A333FAD1A778F9B00F6EFF2 /* BTHDMPubsTest.m in Sources */,
 				D61D01F8A7EDDC948192727E /* BTBlockTests.m in Sources */,
 				D61D045042B58F1554DCB664 /* BTPeerTest.m in Sources */,
+				D8CF7564D9D74D178B847431 /* BTMainnetSyncTests.m in Sources */,
 				DAC2DBFF1953D9AB00C67B0B /* BTTxTestData.m in Sources */,
 				D61D0E2CE98B17CAD0C2A163 /* BTPeerManagerTest.m in Sources */,
 				D61D044A9227BA831FEAA6B9 /* BTBloomFilterTest.m in Sources */,

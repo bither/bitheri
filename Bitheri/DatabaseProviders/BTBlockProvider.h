@@ -42,9 +42,13 @@
 - (BOOL)isExist:(NSData *)blockHash;
 
 
+- (BOOL)insertInitialBlock:(BTBlock *)block;
+
 - (void)addBlock:(BTBlock *)block;
 
 - (void)addBlocks:(NSArray *)blocks;
+
+- (BOOL)saveMainChainBlocks:(NSArray *)blocks addingFromIndex:(NSUInteger)index;
 
 - (void)updateBlock:(NSData *)blockHash withIsMain:(BOOL)isMain;
 
@@ -54,6 +58,7 @@
 
 - (void)removeBlock:(NSData *)blockHash;
 
+- (BOOL)rollbackForkFrom:(BTBlock *)tip to:(BTBlock *)ancestor;
 - (void)cleanOldBlock;
 
 @end

@@ -42,22 +42,23 @@
 #import "NSData+Hash.h"
 #import <openssl/bn.h>
 #import "BTSettings.h"
+#import "NSString+Base58.h"
 
 //#define MAX_TIME_DRIFT    (2*60*60)     // the furthest in the future a block is allowed to be timestamped
 //#define MAX_PROOF_OF_WORK 0x1d00ffffu   // highest value for difficulty target (higher values are less difficult)
 //#define TARGET_TIMESPAN   (14*24*60*60) // the targeted timespan between difficulty target adjustments
 
 // convert difficulty target format to bignum, as per: https://github.com/bitcoin/bitcoin/blob/master/src/uint256.h#L506
-static void setCompact(BIGNUM *bn, uint32_t compact) {
+static BOOL setCompact(BIGNUM *bn, uint32_t compact) {
     uint32_t size = compact >> 24, word = compact & 0x007fffff;
 
     if (size > 3) {
-        BN_set_word(bn, word);
-        BN_lshift(bn, bn, (size - 3) * 8);
+        if (!BN_set_word(bn, word) || !BN_lshift(bn, bn, (size - 3) * 8)) return NO;
     }
-    else BN_set_word(bn, word >> (3 - size) * 8);
+    else if (!BN_set_word(bn, word >> (3 - size) * 8)) return NO;
 
     BN_set_negative(bn, (compact & 0x00800000) != 0);
+    return YES;
 }
 
 static uint32_t getCompact(const BIGNUM *bn) {
@@ -66,8 +67,10 @@ static uint32_t getCompact(const BIGNUM *bn) {
 
     if (size > 3) {
         BN_init(&x);
-        BN_rshift(&x, bn, (size - 3) * 8);
-        compact = BN_get_word(&x);
+        BOOL ok = BN_rshift(&x, bn, (size - 3) * 8);
+        compact = ok ? BN_get_word(&x) : 0;
+        BN_free(&x);
+        if (!ok) return 0;
     }
     else compact = BN_get_word(bn) << (3 - size) * 8;
 
@@ -107,6 +110,14 @@ static uint32_t getCompact(const BIGNUM *bn) {
 // hashes: [tx1, tx2, m2]
 
 @implementation BTBlock
+
++ (instancetype)mainnetCheckpoint {
+    NSData *header = (@"0040bf31bfddb3ed4ce890a6cd46f25dfc6c8b324096898e894c01000000000000000000"
+                      @"a65c6dc9d964e093e833374e7905849eef42f34000bc039f960f9e2d8c4d5edc6012096ba3f00117c42a2697").hexToData;
+    BTBlock *block = [self blockWithMessage:header];
+    block.blockNo = BTC_HEADER_CHECKPOINT_HEIGHT;
+    return block;
+}
 
 // message can be either a merkleblock or header message
 + (instancetype)blockWithMessage:(NSData *)message {
@@ -189,14 +200,17 @@ static uint32_t getCompact(const BIGNUM *bn) {
     // check proof-of-work
     BN_init(&target);
     BN_init(&maxTarget);
-    setCompact(&target, _blockBits);
-    setCompact(&maxTarget, MAX_PROOF_OF_WORK);
-    if (BN_cmp(&target, BN_value_one()) < 0 || BN_cmp(&target, &maxTarget) > 0) return NO; // target out of range
+    BOOL validTarget = setCompact(&target, _blockBits) && setCompact(&maxTarget, MAX_PROOF_OF_WORK) &&
+            BN_cmp(&target, BN_value_one()) >= 0 && BN_cmp(&target, &maxTarget) <= 0;
 
     BIGNUM hash;
     BN_init(&hash);
-    BN_bin2bn(_blockHash.reverse.bytes, (int) _blockHash.length, &hash);
-    return BN_cmp(&hash, &target) <= 0; // block not as difficult as target (smaller values are more difficult)
+    BOOL valid = validTarget && _blockHash.length == 32 && BN_bin2bn(_blockHash.reverse.bytes, 32, &hash) &&
+            BN_cmp(&hash, &target) <= 0;
+    BN_free(&target);
+    BN_free(&maxTarget);
+    BN_free(&hash);
+    return valid;
 
 }
 
@@ -244,6 +258,28 @@ static uint32_t getCompact(const BIGNUM *bn) {
 // Verifies the block difficulty target is correct for the block's position in the chain. Transition time may be 0 if
 // height is not a multiple of BLOCK_DIFFICULTY_INTERVAL.
 //
+- (NSData *)chainWorkAfter:(NSData *)previousWork {
+    // floor(2^256 / (target + 1)), in unsigned big-endian order for comparisons.
+    BN_CTX *ctx = BN_CTX_new();
+    if (!ctx) return nil;
+    BN_CTX_start(ctx);
+    BIGNUM *target = BN_CTX_get(ctx), *numerator = BN_CTX_get(ctx), *work = BN_CTX_get(ctx);
+    NSMutableData *result = nil;
+    if (work && setCompact(target, self.blockBits) && BN_cmp(target, BN_value_one()) >= 0 &&
+        BN_add_word(target, 1) && BN_set_bit(numerator, 256) && BN_div(work, NULL, numerator, target, ctx) &&
+        (previousWork.length == 0 || (previousWork.length == 32 &&
+         BN_bin2bn(previousWork.bytes, 32, numerator) && BN_add(work, work, numerator)))) {
+        int length = BN_num_bytes(work);
+        if (length > 0 && length <= 32) {
+            result = [NSMutableData dataWithLength:32];
+            BN_bn2bin(work, (uint8_t *)result.mutableBytes + 32 - length);
+        }
+    }
+    BN_CTX_end(ctx);
+    BN_CTX_free(ctx);
+    return result;
+}
+
 // The difficulty target algorithm works as follows:
 // The target must be the same as in the previous block unless the block's height is a multiple of 2016. Every 2016
 // blocks there is a difficulty transition where a new difficulty is calculated. The new target is the previous target
@@ -253,7 +289,16 @@ static uint32_t getCompact(const BIGNUM *bn) {
 // intuitively named MAX_PROOF_OF_WORK... since larger values are less difficult.
 - (BOOL)verifyDifficultyFromPreviousBlock:(BTBlock *)previous andTransitionTime:(NSTimeInterval)time {
     if (![_blockPrev isEqual:previous.blockHash] || _blockNo != previous.blockNo + 1) return NO;
-    if ((_blockNo % BLOCK_DIFFICULTY_INTERVAL) == 0 && time == 0) return NO;
+    if ((_blockNo % BLOCK_DIFFICULTY_INTERVAL) == 0 && time == 0) {
+#if BITCOIN_TESTNET
+        return NO;
+#else
+        // A pruned wallet may have the checkpoint parent but lack the start of its period.
+        return _blockNo == BTC_HEADER_CHECKPOINT_HEIGHT && [_blockPrev isEqual:BTC_HEADER_CHECKPOINT_PARENT] &&
+                _blockRoot.length == 32 && [_blockHash isEqual:BTC_HEADER_CHECKPOINT_HASH] &&
+                [self.toDataWithHash.SHA256_2 isEqual:_blockHash];
+#endif
+    }
 
 #if BITCOIN_TESTNET
     //TODO: implement testnet difficulty rule check
@@ -265,6 +310,7 @@ static uint32_t getCompact(const BIGNUM *bn) {
     int32_t timespan = (int32_t) ((int64_t) previous.blockTime - (int64_t) time);
     BIGNUM target, maxTarget, span, targetSpan, bn;
     BN_CTX *ctx = BN_CTX_new();
+    if (!ctx) return NO;
 
     // limit difficulty transition to -75% or +400%
     if (timespan < TARGET_TIMESPAN / 4) timespan = TARGET_TIMESPAN / 4;
@@ -276,17 +322,20 @@ static uint32_t getCompact(const BIGNUM *bn) {
     BN_init(&span);
     BN_init(&targetSpan);
     BN_init(&bn);
-    setCompact(&target, previous.blockBits);
-    setCompact(&maxTarget, MAX_PROOF_OF_WORK);
-    BN_set_word(&span, (unsigned int) timespan);
-    BN_set_word(&targetSpan, TARGET_TIMESPAN);
-    BN_mul(&bn, &target, &span, ctx);
-    BN_div(&target, NULL, &bn, &targetSpan, ctx);
-    if (BN_cmp(&target, &maxTarget) > 0) BN_copy(&target, &maxTarget); // limit to MAX_PROOF_OF_WORK
+    BOOL valid = setCompact(&target, previous.blockBits) && setCompact(&maxTarget, MAX_PROOF_OF_WORK) &&
+            BN_set_word(&span, (unsigned int) timespan) && BN_set_word(&targetSpan, TARGET_TIMESPAN) &&
+            BN_mul(&bn, &target, &span, ctx) && BN_div(&target, NULL, &bn, &targetSpan, ctx);
+    const BIGNUM *limited = BN_cmp(&target, &maxTarget) > 0 ? &maxTarget : &target;
+    valid = valid && _blockBits != 0 && _blockBits == getCompact(limited);
     BN_CTX_end(ctx);
     BN_CTX_free(ctx);
 
-    return _blockBits == getCompact(&target);
+    BN_free(&target);
+    BN_free(&maxTarget);
+    BN_free(&span);
+    BN_free(&targetSpan);
+    BN_free(&bn);
+    return valid;
 }
 
 // recursively walks the merkle tree in depth first order, calling leaf(hash, flag) for each stored hash, and

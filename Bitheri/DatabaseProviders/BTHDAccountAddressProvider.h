@@ -93,6 +93,7 @@
 - (NSArray *)getUnconfirmedSpentOutByHDAccountId:(int)hdAccountId pathType:(PathType)pathType;
 
 - (BTTx *)updateOutHDAccountId:(BTTx *)tx;
+- (BOOL)populateOutHDAccountId:(BTTx *)tx;
 
 - (NSArray *)getRelatedHDAccountIdListFromAddresses:(NSArray *)addresses;
 

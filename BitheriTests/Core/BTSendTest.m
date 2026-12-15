@@ -22,7 +22,7 @@
 #import "NSData+Hash.h"
 #import "BTAddress.h"
 #import "BTBlockChain.h"
-#import "BTBlockTestData.h"
+#import "BTSettings.h"
 #import "BTTestHelper.h"
 #import "BTIn.h"
 #import "BTOut.h"
@@ -56,9 +56,9 @@
 - (void)testSendWithoutFee;{
     BTAddress *address = [[BTAddress alloc] initWithAddress:@"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3" encryptPrivKey:nil pubKey:[NSData new] hasPrivKey:YES isXRandom:NO];
 
-    [[BTBlockChain instance] addSPVBlock:[BTBlockTestData getMainBlock:100]];
+    XCTAssertTrue([[BTBlockChain instance] addSPVBlock:[BTBlock mainnetCheckpoint]]);
 
-    BTTx *txItem1 = [self formatTx:@[@"00000000000000000000000000000002", @302400, @[@[@0, @"00000000000000000000000000000001", @0]], @[
+    BTTx *txItem1 = [self formatTx:@[@"00000000000000000000000000000002", @(BTC_HEADER_CHECKPOINT_HEIGHT - 100), @[@[@0, @"00000000000000000000000000000001", @0]], @[
             @[@0, @"1", @1000000, @"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3"]
     ]
     ]];
@@ -72,7 +72,7 @@
     XCTAssert([self isArrayEqual:[self getInIndexes:tx] and:@[@(0)]]);
 
     // second tx 's coin depth is small than first tx, so use first tx
-    BTTx *txItem2 = [self formatTx:@[@"00000000000000000000000000000004", @302402, @[@[@0, @"00000000000000000000000000000003", @0]], @[
+    BTTx *txItem2 = [self formatTx:@[@"00000000000000000000000000000004", @(BTC_HEADER_CHECKPOINT_HEIGHT - 98), @[@[@0, @"00000000000000000000000000000003", @0]], @[
             @[@0, @"2", @1000000, @"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3"]
     ]
     ]];
@@ -85,7 +85,7 @@
     XCTAssert([self isArrayEqual:[self getInIndexes:tx] and:@[@(0)]]);
 
     // third tx 's coin depth is more than first tx, so use third tx
-    BTTx *txItem3 = [self formatTx:@[@"00000000000000000000000000000006", @302404, @[@[@0, @"00000000000000000000000000000005", @0]], @[
+    BTTx *txItem3 = [self formatTx:@[@"00000000000000000000000000000006", @(BTC_HEADER_CHECKPOINT_HEIGHT - 96), @[@[@0, @"00000000000000000000000000000005", @0]], @[
             @[@0, @"3", @5000000, @"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3"]
     ]
     ]];
@@ -113,9 +113,9 @@
 //    [BTSettings instance].feeBase = 100000;
     BTAddress *address = [[BTAddress alloc] initWithAddress:bitherAddr encryptPrivKey:nil pubKey:[NSData new] hasPrivKey:YES isXRandom:NO];
 
-    [[BTBlockChain instance] addSPVBlock:[BTBlockTestData getMainBlock:100]];
+    XCTAssertTrue([[BTBlockChain instance] addSPVBlock:[BTBlock mainnetCheckpoint]]);
 
-    BTTx *txItem1 = [self formatTx:@[@"00000000000000000000000000000002", @302400, @[@[@0, @"00000000000000000000000000000001", @0]], @[
+    BTTx *txItem1 = [self formatTx:@[@"00000000000000000000000000000002", @(BTC_HEADER_CHECKPOINT_HEIGHT - 100), @[@[@0, @"00000000000000000000000000000001", @0]], @[
             @[@0, @"1", @100000, bitherAddr]
     ]
     ]];
@@ -159,7 +159,7 @@
 //    XCTAssertEqual(1, [self getInIndexes:tx].count);
 //    XCTAssertEqual(24, [self getOutAddresses:tx].count);
 
-    BTTx *txItem2 = [self formatTx:@[@"00000000000000000000000000000004", @302402, @[@[@0, @"00000000000000000000000000000003", @0]], @[
+    BTTx *txItem2 = [self formatTx:@[@"00000000000000000000000000000004", @(BTC_HEADER_CHECKPOINT_HEIGHT - 98), @[@[@0, @"00000000000000000000000000000003", @0]], @[
             @[@0, @"2", @100000, @"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3"]
     ]
     ]];
@@ -197,7 +197,7 @@
 //    XCTAssertEqual(1, [self getInIndexes:tx].count);
 //    XCTAssertEqual(24, [self getOutAddresses:tx].count);
 
-    BTTx *txItem3 = [self formatTx:@[@"00000000000000000000000000000006", @302404, @[@[@0, @"00000000000000000000000000000005", @0]], @[
+    BTTx *txItem3 = [self formatTx:@[@"00000000000000000000000000000006", @(BTC_HEADER_CHECKPOINT_HEIGHT - 96), @[@[@0, @"00000000000000000000000000000005", @0]], @[
             @[@0, @"3", @500000, @"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3"]
     ]
     ]];

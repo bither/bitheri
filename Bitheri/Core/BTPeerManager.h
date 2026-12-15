@@ -44,6 +44,8 @@
 
 @property(nonatomic, readonly) BOOL connected;
 @property(nonatomic, readonly) uint32_t lastBlockHeight;
+// nil without an admitted peer, zero when the selected chain is ready for sending.
+@property(nonatomic, readonly) NSNumber *blocksRemainingForSend;
 @property(nonatomic, readonly) double syncProgress;
 @property(nonatomic, strong) BTBlockChain *blockChain;
 @property(nonatomic, strong) BTPeer *downloadPeer;
@@ -55,12 +57,16 @@
 
 + (instancetype)instance;
 
+// Read-only recovery for an existing wallet. Completion is delivered on the main queue.
+- (void)verifyRestoredTip:(BTBlock *)tip completion:(void (^)(BOOL verified))completion;
+
 - (void)initAddress;
 
 - (void)start;
 
 - (void)stop;
 
+- (void)clearPeers;
 - (void)clearPeerAndRestart;
 
 - (void)publishTransaction:(BTTx *)transaction completion:(void (^)(NSError *error))completion;

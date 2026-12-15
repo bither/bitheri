@@ -68,6 +68,9 @@
 
 - (BOOL)registerTx:(BTTx *)tx withTxNotificationType:(TxNotificationType)txNotificationType confirmed:(BOOL) confirmed;
 
+- (BOOL)registerTx:(BTTx *)tx withTxNotificationType:(TxNotificationType)type confirmed:(BOOL)confirmed
+        writeFailed:(BOOL *)writeFailed;
+
 - (BOOL)isTxRelated:(BTTx *)tx;
 
 - (NSArray *)outs;

@@ -30,7 +30,9 @@
 
 + (instancetype)instance;
 
-- (void)addSPVBlock:(BTBlock *)block;
+- (BOOL)addSPVBlock:(BTBlock *)block;
+
+- (BTBlock *)getBlock:(NSData *)blockHash;
 
 - (int)getBlockCount;
 
@@ -38,9 +40,16 @@
 
 - (void)relayedBlock:(BTBlock *)block withCallback:(void (^)(BTBlock *b, BOOL isConfirm))callback;
 
+// A positive result counts accepted blocks, zero is invalid data, and -1 is a local write failure.
+- (void)relayedBlock:(BTBlock *)block registerMatches:(BOOL (^)(BTBlock *block))registerMatches
+          withResult:(void (^)(BTBlock *block, NSInteger result))callback;
+
 - (int)relayedBlockHeadersForMainChain:(NSArray *)blocks;
 
 - (int)relayedBlocks:(NSArray *)blocks;
+- (int)relayedBlocks:(NSArray *)blocks registerMatches:(BOOL (^)(BTBlock *block))registerMatches;
+
+- (BOOL)rollbackForkFrom:(BTBlock *)tip to:(BTBlock *)ancestor;
 
 - (BOOL)rollbackBlock:(uint32_t)blockNo;
 

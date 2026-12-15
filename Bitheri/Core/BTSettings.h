@@ -44,6 +44,7 @@
 
 #define NODE_WITNESS          1 << 3
 #define NODE_BITCOIN_CASH     1 << 5
+#define NODE_BLAKE2B          (1ULL << 28)
 #define MAX_PEERS_COUNT       100
 #define NODE_NETWORK          1  // services value indicating a node offers full blocks, not just headers
 #define PROTOCOL_TIMEOUT      30.0
@@ -71,6 +72,7 @@
 #define ERR_TX_WAIT_CONFIRM_CODE                 2003
 #define ERR_TX_CAN_NOT_CALCULATE_CODE                 2004
 #define ERR_TX_MAX_SIZE_CODE    2005
+#define ERR_TX_WRITE_FAILED     2006
 
 #define ERR_TX_WAIT_CONFIRM_AMOUNT @"ERR_TX_WAIT_CONFIRM_AMOUNT"
 #define ERR_TX_NOT_ENOUGH_MONEY_LACK @"ERR_TX_NOT_ENOUGH_MONEY_LACK"
@@ -127,6 +129,11 @@
 #endif
 
 // block
+// BTC mainnet difficulty period beginning 2026-11-27 (block hashes in wire order).
+#define BTC_HEADER_CHECKPOINT_HEIGHT 977760
+#define BTC_HEADER_CHECKPOINT_HASH @"0000000000000000000141189eb49e8b217f8e8dc9871358c4661d9f13f345cc".hexToData.reverse
+#define BTC_HEADER_CHECKPOINT_PARENT @"000000000000000000014c898e899640328b6cfc5df246cda690e84cedb3ddbf".hexToData.reverse
+
 #define BLOCK_DIFFICULTY_INTERVAL 2016      // number of blocks between difficulty target adjustments
 #define BLOCK_UNKNOWN_HEIGHT       INT32_MAX
 

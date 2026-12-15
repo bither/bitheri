@@ -367,6 +367,12 @@
 }
 
 - (BOOL)registerTx:(BTTx *)tx withTxNotificationType:(TxNotificationType)txNotificationType confirmed:(BOOL)confirmed {
+    return [self registerTx:tx withTxNotificationType:txNotificationType confirmed:confirmed writeFailed:NULL];
+}
+
+- (BOOL)registerTx:(BTTx *)tx withTxNotificationType:(TxNotificationType)txNotificationType confirmed:(BOOL)confirmed
+        writeFailed:(BOOL *)writeFailed {
+    if (writeFailed) *writeFailed = NO;
     if ([[BTTxProvider instance] isTxDoubleSpendWithConfirmedTx:tx]) {
         // double spend with confirmed tx
         return false;
@@ -374,7 +380,10 @@
 
     BOOL isRegister = NO;
     BTTx *compressedTx;
-    tx = [[BTHDAccountAddressProvider instance] updateOutHDAccountId:tx];
+    if (![[BTHDAccountAddressProvider instance] populateOutHDAccountId:tx]) {
+        if (writeFailed) *writeFailed = YES;
+        return NO;
+    }
     if (txNotificationType != txSend) {
         compressedTx = [self compressTx:tx];
     } else {
@@ -425,6 +434,11 @@
         isRegister = YES;
     } else {
         NSArray *inAddresses = [[BTTxProvider instance] getInAddresses:compressedTx];
+        NSArray *accountIds = inAddresses ? [[BTHDAccountAddressProvider instance] getRelatedHDAccountIdListFromAddresses:inAddresses] : nil;
+        if (!accountIds) {
+            if (writeFailed) *writeFailed = YES;
+            return NO;
+        }
         for (NSString *address in inAddresses) {
             if ([self.addressesSet containsObject:address]) {
                 [needNotifyAddressHashSet addObject:address];
@@ -435,11 +449,14 @@
 //            }
 
         }
-        [needNotifyHDAccountIdHS addObjectsFromArray:[[BTHDAccountAddressProvider instance] getRelatedHDAccountIdListFromAddresses:inAddresses]];
+        [needNotifyHDAccountIdHS addObjectsFromArray:accountIds];
         isRegister = needNotifyAddressHashSet.count > 0 || needNotifyHDAccountIdHS.count > 0;
     }
     if (needNotifyAddressHashSet.count > 0 || needNotifyHDAccountIdHS.count > 0) {
-        [[BTTxProvider instance] add:compressedTx];
+        if (![[BTTxProvider instance] saveTransaction:compressedTx]) {
+            if (writeFailed) *writeFailed = YES;
+            return NO;
+        }
         DDLogDebug(@"register tx %@", [NSString hexWithHash:compressedTx.txHash]);
     }
     for (BTAddress *address in [BTAddressManager instance].allAddresses) {

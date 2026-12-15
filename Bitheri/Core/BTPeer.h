@@ -108,6 +108,28 @@ typedef enum {
 //- (instancetype)initWithAddress:(uint32_t)address andPort:(uint16_t)port;
 - (instancetype)initWithAddress:(uint32_t)address port:(uint16_t)port timestamp:(NSTimeInterval)timestamp services:(uint64_t)services;
 
+@property(atomic, readonly) BOOL checkingMainnetHeaders;
+- (void)refreshMainnetHeadersAfterHeight:(uint32_t)height;
+- (void)refreshMainnetHeadersAfterHeight:(uint32_t)height fromHistoricalAncestor:(BTBlock *)ancestor;
+- (NSData *)historicalHashAtHeight:(uint32_t)height;
+- (BOOL)hasPendingBulkInventory;
+- (void)recordAcceptedBlocks:(NSArray *)blocks atHeight:(uint32_t)height;
+- (void)clearPendingAnnouncement;
+- (void)awaitBlockAfterHeight:(uint32_t)height;
+- (NSData *)verifiedTipHash;
+- (NSData *)verifiedWorkAtHeight:(uint32_t)height;
+- (NSComparisonResult)compareChainWork:(BTPeer *)peer;
+- (BOOL)hasBestVerifiedWork;
+- (BOOL)agreesWithCachedTip:(BTBlock *)block;
++ (void)restoreMainnetHeaders;
+- (void)saveVerifiedBlock:(BTBlock *)block;
+- (BOOL)conflictsWithStrongerChain;
+- (void)recordAcceptedHeight:(uint32_t)height;
+- (BOOL)matchesVerifiedHash:(NSData *)hash atHeight:(uint32_t)height;
+
+// On a fresh peer, prove the stored tip using headers and close without joining wallet sync.
+- (void)verifyRestoredTip:(BTBlock *)tip completion:(void (^)(BOOL verified))completion;
+
 - (void)connectPeer;
 
 - (void)disconnectPeer;

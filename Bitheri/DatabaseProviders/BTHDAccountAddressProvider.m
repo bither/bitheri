@@ -703,7 +703,12 @@
             , [NSString base58WithData:address.pub], @(address.isSyncedComplete)];
 }
 
-- (BTTx *)updateOutHDAccountId:(BTTx *) tx; {
+- (BTTx *)updateOutHDAccountId:(BTTx *)tx {
+    [self populateOutHDAccountId:tx];
+    return tx;
+}
+
+- (BOOL)populateOutHDAccountId:(BTTx *)tx {
     NSArray *addressList = [tx getOutAddressList];
     if ([addressList count] > 0) {
         NSMutableSet *set = [NSMutableSet new];
@@ -715,46 +720,52 @@
         }
 
         NSString *sql = [NSString stringWithFormat:@"select address,hd_account_id from hd_account_addresses where address in (%@)", [temp componentsJoinedByString:@","]];
-        __block BTTx *blockTx = tx;
+        __block BOOL complete = NO;
         [[BTDatabaseManager instance].getTxDbQueue inDatabase:^(FMDatabase *db) {
             FMResultSet *rs = [db executeQuery:sql];
-            while ([rs next]) {
+            if (!rs) return;
+            NSError *error = nil;
+            while ([rs nextWithError:&error]) {
                 NSString *address = [rs stringForColumnIndex:0];
                 int hdAccountId = [rs intForColumnIndex:1];
-                for (BTOut *out in [blockTx outs]) {
+                for (BTOut *out in tx.outs) {
                     if ([out.outAddress isEqualToString:address]) {
                         out.hdAccountId = hdAccountId;
                     }
                 }
             }
             [rs close];
+            complete = !error;
         }];
-
+        return complete;
     }
-    return tx;
+    return YES;
 }
 
-- (NSArray *)getRelatedHDAccountIdListFromAddresses:(NSArray *)addresses; {
-    __block NSMutableArray *hdAccountIdList = [NSMutableArray new];
-    if ([addresses count] > 0) {
-        NSMutableSet *set = [NSMutableSet new];
-        [set addObjectsFromArray:addresses];
+- (NSArray *)getRelatedHDAccountIdListFromAddresses:(NSArray *)addresses {
+    if (!addresses.count) return @[];
+    __block NSArray *hdAccountIdList = nil;
+    NSMutableSet *set = [NSMutableSet new];
+    [set addObjectsFromArray:addresses];
 
-        NSMutableArray *temp = [NSMutableArray new];
-        for (NSString *address in set) {
-            [temp addObject:[NSString stringWithFormat:@"'%@'", address]];
-        }
-
-        NSString *sql = [NSString stringWithFormat:@"select distinct hd_account_id from hd_account_addresses where address in (%@) ", [temp componentsJoinedByString:@","]];
-
-        [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
-            FMResultSet *rs = [db executeQuery:sql];
-            while ([rs next]) {
-                [hdAccountIdList addObject:@([rs intForColumnIndex:0])];
-            }
-            [rs close];
-        }];
+    NSMutableArray *temp = [NSMutableArray new];
+    for (NSString *address in set) {
+        [temp addObject:[NSString stringWithFormat:@"'%@'", address]];
     }
+
+    NSString *sql = [NSString stringWithFormat:@"select distinct hd_account_id from hd_account_addresses where address in (%@) ", [temp componentsJoinedByString:@","]];
+
+    [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
+        FMResultSet *rs = [db executeQuery:sql];
+        if (!rs) return;
+        NSMutableArray *ids = [NSMutableArray array];
+        NSError *error = nil;
+        while ([rs nextWithError:&error]) {
+            [ids addObject:@([rs intForColumnIndex:0])];
+        }
+        [rs close];
+        if (!error) hdAccountIdList = ids;
+    }];
     return hdAccountIdList;
 }
 

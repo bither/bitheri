@@ -39,6 +39,8 @@
 #import <Foundation/Foundation.h>
 //#import "BTBlockItem.h"
 
+@class BTTx;
+
 @interface BTBlock : NSObject
 
 @property(nonatomic, assign) uint32_t blockNo;
@@ -52,6 +54,8 @@
 @property(nonatomic, assign) BOOL isMain;
 
 @property(nonatomic, readonly) NSArray *txHashes; // the matched tx hashes in the block
+// Received alongside a filtered block, consumed only when the wallet accepts the block.
+@property(nonatomic, strong) NSMutableArray<BTTx *> *matchedTransactions;
 
 @property(nonatomic, readonly) uint32_t totalTransactions;
 @property(nonatomic, readonly) NSData *hashes;
@@ -65,6 +69,8 @@
 @property(nonatomic, readonly, getter = toData) NSData *data;
 
 // message can be either a merkle block or header message
++ (instancetype)mainnetCheckpoint;
+
 + (instancetype)blockWithMessage:(NSData *)message;
 
 - (instancetype)initWithMessage:(NSData *)message;
@@ -79,6 +85,9 @@
 
 // true if the given tx hash is known to be included in the block
 - (BOOL)containsTxHash:(NSData *)txHash;
+
+// 32-byte unsigned big-endian cumulative work, or nil if calculation failed.
+- (NSData *)chainWorkAfter:(NSData *)previousWork;
 
 // Verifies the block difficulty target is correct for the block's position in the chain. Transition time may be 0 if
 // height is not a multiple of BLOCK_DIFFICULTY_INTERVAL.

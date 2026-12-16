@@ -13,13 +13,13 @@
 @implementation BTMinerFeeUtil
 
 + (uint64_t)getFinalMinerFee:(uint64_t)fee isNoPrivKey:(BOOL)isNoPrivKey {
-    long finalFee = MAX(fee, 1000);
+    uint64_t finalFee = MAX(fee, 546llu);
     if (isNoPrivKey == FALSE) {
         return finalFee;
     }
     NSString *feeHex = [BTMinerFeeUtil longToHex:finalFee];
     if (feeHex == NULL || feeHex.length == 0) {
-        return fee;
+        return finalFee;
     }
     
     BOOL isAddress = false;

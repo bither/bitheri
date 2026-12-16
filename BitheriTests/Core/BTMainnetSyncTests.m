@@ -1,10 +1,16 @@
 #import <XCTest/XCTest.h>
+#import <objc/runtime.h>
 #import "BTPeerManager.h"
 #import "BTBlockProvider.h"
 #import "BTTxProvider.h"
 #import "BTSettings.h"
 #import "BTTx.h"
+#import "BTTxBuilder.h"
+#import "BTOut.h"
+#import "BTAddress.h"
 #import "BTAddressManager.h"
+#import "BTHDAccount.h"
+#import "NSString+Base58.h"
 #import "NSMutableData+Bitcoin.h"
 #import "NSData+Hash.h"
 #import "FMDatabaseAdditions.h"
@@ -166,6 +172,48 @@
 }
 @end
 
+@interface DiscoveryTestManager : HeaderTestManager
+@property NSUInteger searches;
+@property(strong) XCTestExpectation *retry;
+@property(strong) NSMutableArray *pendingLimits;
+@end
+
+@implementation DiscoveryTestManager
+- (void)maxPeerCountWithCompletion:(void (^)(int))completion {
+    if (self.pendingLimits) [self.pendingLimits addObject:[completion copy]];
+    else completion(2);
+}
+- (NSArray *)bestPeersWithMaxPeerCount:(int)count {
+    if (++self.searches == 2) [self.retry fulfill];
+    return @[];
+}
+- (NSData *)peerBloomFilter:(BTPeer *)peer { return @"01".hexToData; }
+@end
+
+@interface DiscoveryTestPeer : HeaderTestPeer
+@property(strong) NSMutableArray *messages;
+@end
+
+@implementation DiscoveryTestPeer
+- (void)connectFail {}
+- (void)connectError {}
+- (void)sendFilterLoadMessage:(NSData *)filter { [self.messages addObject:filter]; }
+- (void)sendMemPoolMessage { [self.messages addObject:@"mempool"]; }
+@end
+
+@interface BTHDAccount (ChangeTests)
+- (NSString *)getNewChangeAddressForPathType:(PathType)path;
+@end
+
+@interface SegwitTestAccount : BTHDAccount
+@end
+
+@implementation SegwitTestAccount
+- (BTBIP32Key *)masterKey:(NSString *)password {
+    return [[BTBIP32Key alloc] initWithSeed:[NSMutableData dataWithLength:64]];
+}
+@end
+
 @interface BTMainnetSyncTests : XCTestCase
 @property(nonatomic, strong) BTBlock *originalCheckpoint;
 @end
@@ -181,6 +229,535 @@
 - (void)tearDown {
     [BTBlockChain.instance setValue:self.originalCheckpoint forKey:@"spvCheckpoint"];
     [super tearDown];
+}
+
+- (void)testMempoolAcceptsOutputsAtTheSendMinimum {
+    XCTAssertEqual(TX_MIN_OUTPUT_AMOUNT, 546u);
+    for (NSString *script in @[@"a914000000000000000000000000000000000000000087",
+                                @"76a914000000000000000000000000000000000000000088ac"]) {
+        for (NSNumber *amount in @[@0, @545, @546, @547, @5000, @5460]) {
+            BTTx *tx = [BTTx new];
+            [tx addOutputScript:script.hexToData amount:amount.unsignedLongLongValue];
+            XCTAssertEqual(tx.hasDustOut, amount.integerValue < 546);
+            [tx addOutputScript:script.hexToData amount:546];
+            XCTAssertEqual(tx.hasDustOut, amount.integerValue < 546);
+            [tx addOutputScript:script.hexToData amount:545];
+            XCTAssertTrue(tx.hasDustOut);
+        }
+    }
+}
+
+- (void)testSendMinimumAndMinerFeeFloor {
+    BTOut *funding = [BTOut new];
+    funding.txHash = [NSMutableData dataWithLength:32];
+    funding.outValue = 100000;
+    funding.outScript = @"76a914000000000000000000000000000000000000000088ac".hexToData;
+    NSString *change = @"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3";
+    for (NSNumber *amount in @[@545, @546, @547, @5000, @5460]) {
+        NSError *error = nil;
+        BTTx *tx = [[BTTxBuilder instance] buildTxWithOutputs:@[funding] toAddresses:@[@"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"]
+                         amounts:@[amount] changeAddress:change dynamicFeeBase:1000 isNoPrivKey:NO andError:&error];
+        if (amount.integerValue < 546) {
+            XCTAssertNil(tx);
+            XCTAssertEqual(error.code, ERR_TX_DUST_OUT_CODE);
+        } else {
+            XCTAssertNil(error);
+            XCTAssertEqual(tx.ins.count, 1u);
+            XCTAssertEqual(tx.outs.count, 2u);
+            XCTAssertTrue([[tx.outs valueForKey:@"outAddress"] containsObject:change]);
+            XCTAssertEqual(funding.outValue - [BTTxBuilder getAmount:tx.outs], 546u);
+        }
+    }
+}
+
+- (BTTx *)paymentWithInput:(uint64_t)input feeBase:(uint64_t)feeBase hd:(BOOL)hd {
+    return [self paymentWithInputs:@[@(input)] feeBase:feeBase hd:hd];
+}
+
+- (BTTx *)paymentWithInputs:(NSArray<NSNumber *> *)inputs feeBase:(uint64_t)feeBase hd:(BOOL)hd {
+    NSString *to = @"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+    NSString *change = @"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3";
+    NSMutableArray *txs = [NSMutableArray array];
+    NSMutableArray<BTOut *> *outs = [NSMutableArray array];
+    for (NSNumber *input in inputs) {
+        BTTx *prev = [BTTx new];
+        prev.blockNo = 1;
+        [prev addOutputAddress:change amount:input.unsignedLongLongValue];
+        BTOut *funding = prev.outs.firstObject;
+        funding.txHash = prev.toData.SHA256_2;
+        [txs addObject:prev];
+        [outs addObject:funding];
+    }
+    if (hd) {
+        return [[BTTxBuilder instance] buildTxWithOutputs:outs toAddresses:@[to] amounts:@[@10000]
+                  changeAddress:change dynamicFeeBase:feeBase isNoPrivKey:NO andError:NULL];
+    }
+    BTAddress *address = [BTAddress new];
+    address.pubKey = [NSMutableData dataWithLength:33];
+    BTTx *tx = [BTTx new];
+    [tx addOutputAddress:to amount:10000];
+    return [[BTTxBuilderDefault new] buildTxForAddress:address andScriptPubKey:outs.firstObject.outScript
+            WithUnspendTxs:txs andTx:tx andChangeAddress:change dynamicFeeBase:feeBase isNoPrivKey:YES coin:BTC];
+}
+
+- (void)testChangeMustExceed546AndCannotReduceTheMinerFeeFloor {
+    for (NSNumber *hd in @[@YES, @NO]) {
+        XCTAssertNil([self paymentWithInput:10545 feeBase:1000 hd:hd.boolValue]);
+        BTTx *exact = [self paymentWithInput:10546 feeBase:1000 hd:hd.boolValue];
+        XCTAssertEqual(exact.outs.count, 1u);
+        XCTAssertEqual([BTTxBuilder getAmount:exact.outs], 10000u);
+        for (NSNumber *rate in @[@1000, @10000]) {
+            uint64_t fee = rate.intValue == 1000 ? 546 : 2270;
+            for (uint64_t change = 545; change <= 547; change++) {
+                BTTx *tx = [self paymentWithInput:10000 + fee + change feeBase:rate.intValue hd:hd.boolValue];
+                XCTAssertEqual(tx.outs.count, change <= 546 ? 1u : 2u);
+                XCTAssertEqual(((BTOut *)tx.outs.firstObject).outValue, 10000u);
+                if (change > 546) XCTAssertEqual(((BTOut *)tx.outs.lastObject).outValue, change);
+            }
+        }
+        BTTx *repriced = [self paymentWithInput:11092 feeBase:5000 hd:hd.boolValue];
+        XCTAssertEqual(repriced.outs.count, 1u);
+        XCTAssertEqual([BTTxBuilder getAmount:repriced.outs], 10000u);
+    }
+}
+
+- (void)testRetryWithoutChangeOnlyWhenTheSmallerTransactionIsFunded {
+    for (NSNumber *hd in @[@YES, @NO]) {
+        // One compressed P2PKH input costs 1930 sat with one output, 2270 with two.
+        XCTAssertNil([self paymentWithInput:11929 feeBase:10000 hd:hd.boolValue]);
+        for (NSNumber *input in @[@11930, @12000]) {
+            BTTx *tx = [self paymentWithInput:input.unsignedLongLongValue feeBase:10000 hd:hd.boolValue];
+            XCTAssertEqual(tx.ins.count, 1u);
+            XCTAssertEqual(tx.outs.count, 1u);
+            XCTAssertEqual([BTTxBuilder getAmount:tx.outs], 10000u);
+            XCTAssertEqual(tx.estimationTxSize, 193u);
+        }
+        BTTx *change = [self paymentWithInput:13000 feeBase:10000 hd:hd.boolValue];
+        XCTAssertEqual(change.outs.count, 2u);
+        XCTAssertEqual(((BTOut *)change.outs.lastObject).outValue, 730u);
+    }
+}
+
+- (void)testCheaperNoChangePaymentWinsOverAddingAnInput {
+    for (NSNumber *hd in @[@YES, @NO]) {
+        // Paying 2000 sat without change costs less than adding a second input for 3760 sat.
+        BTTx *tx = [self paymentWithInputs:@[@12000, @5000] feeBase:10000 hd:hd.boolValue];
+        XCTAssertEqual(tx.ins.count, 1u);
+        XCTAssertEqual(tx.outs.count, 1u);
+        XCTAssertEqual(12000 - [BTTxBuilder getAmount:tx.outs], 2000u);
+        XCTAssertEqual(tx.estimationTxSize, 193u);
+    }
+}
+
+- (void)testSizeExcludesChangeDroppedAfterRepricing {
+    for (NSNumber *hd in @[@YES, @NO]) {
+        BTTx *tx = [self paymentWithInput:12000 feeBase:7000 hd:hd.boolValue];
+        XCTAssertEqual(tx.ins.count, 1u);
+        XCTAssertEqual(tx.outs.count, 1u);
+        XCTAssertEqual([BTTxBuilder getAmount:tx.outs], 10000u);
+        XCTAssertEqual(tx.estimationTxSize, 193u);
+    }
+}
+
+- (void)testSegwitPaymentAddsAnInputOnlyWhenRequired {
+    BTTx *prev = [BTTx new];
+    NSString *change = @"3JvL6Ymt8MVWiCNHC7oWU6nLeHNJKLZGLN";
+    [prev addOutputAddress:change amount:11600];
+    [prev addOutputAddress:@"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3" amount:50];
+    for (BTOut *out in prev.outs) out.txHash = [NSMutableData dataWithLength:32];
+    for (NSArray<NSNumber *> *inputs in @[@[@11600, @50], @[@11600, @5000], @[@11000, @5000]]) {
+        ((BTOut *)prev.outs.firstObject).outValue = inputs.firstObject.unsignedLongLongValue;
+        ((BTOut *)prev.outs.lastObject).outValue = inputs.lastObject.unsignedLongLongValue;
+        BTTx *tx = [[BTTxBuilder instance] buildTxWithOutputs:prev.outs
+                toAddresses:@[@"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"] amounts:@[@10000]
+                changeAddress:change dynamicFeeBase:10000 isNoPrivKey:YES andError:NULL];
+        if (inputs.firstObject.integerValue == 11600) {
+            XCTAssertEqual(tx.ins.count, 1u);
+            XCTAssertEqual(tx.outs.count, 1u);
+            XCTAssertEqual([BTTxBuilder getAmount:tx.outs], 10000u);
+            XCTAssertEqual(tx.estimationTxSize, 136u);
+        } else {
+            XCTAssertEqual(tx.ins.count, 2u);
+            XCTAssertEqual(tx.outs.count, 2u);
+            XCTAssertEqual(tx.estimationTxSize, 319u);
+            XCTAssertEqualObjects(((BTOut *)tx.outs.lastObject).outAddress, change);
+            XCTAssertEqual(((BTOut *)tx.outs.lastObject).outValue, 2810u);
+        }
+    }
+}
+
+- (void)testHDSizeLimitUsesOnlySelectedInputsAndFinalOutputs {
+    NSString *change = @"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3";
+    NSArray *to = @[@"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"];
+    BTTx *prev = [BTTx new];
+    for (NSUInteger i = 0; i < 673; i++) {
+        [prev addOutputAddress:i < 667 ? change : @"3JvL6Ymt8MVWiCNHC7oWU6nLeHNJKLZGLN"
+                        amount:i == 0 ? 11100 : 1000];
+    }
+    NSData *hash = prev.toData.SHA256_2;
+    for (BTOut *out in prev.outs) out.txHash = hash;
+    BTTxBuilder *builder = [BTTxBuilder instance];
+    NSError *error = nil;
+    BTTx *small = [builder buildTxWithOutputs:prev.outs toAddresses:to amounts:@[@10000]
+            changeAddress:change dynamicFeeBase:1000 isNoPrivKey:NO andError:&error];
+    XCTAssertNil(error);
+    XCTAssertEqual(small.ins.count, 1u);
+    XCTAssertEqual(small.outs.count, 2u);
+    XCTAssertEqual(small.estimationTxSize, 227u);
+
+    // At 1 sat/vB, all 673 inputs fit with one output but exceed the limit with change.
+    uint64_t total = [BTTxBuilder getAmount:prev.outs];
+    BTTx *exact = [builder buildTxWithOutputs:prev.outs toAddresses:to amounts:@[@(total - 99979)]
+            changeAddress:change dynamicFeeBase:1000 isNoPrivKey:NO andError:&error];
+    XCTAssertNil(error);
+    XCTAssertEqual(exact.ins.count, prev.outs.count);
+    XCTAssertEqual(exact.outs.count, 1u);
+    XCTAssertEqual(exact.estimationTxSize, 99979u);
+    NSArray *oversize = @[@(total - 100013 - 547)];
+    XCTAssertNil([builder buildTxWithOutputs:prev.outs toAddresses:to amounts:oversize
+            changeAddress:change dynamicFeeBase:1000 isNoPrivKey:NO andError:&error]);
+    XCTAssertEqual(error.code, ERR_TX_MAX_SIZE_CODE);
+    XCTAssertNil([builder buildTxWithOutputs:prev.outs toAddresses:to amounts:oversize
+            changeAddress:change dynamicFeeBase:1000 isNoPrivKey:NO andError:NULL]);
+}
+
+- (void)testSweepKeepsTheFeeAndPaymentMinimumsSeparate {
+    BTTx *prev = [BTTx new];
+    [prev addOutputAddress:@"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3" amount:1092];
+    BTOut *funding = prev.outs.firstObject;
+    funding.txHash = [NSMutableData dataWithLength:32];
+    for (NSNumber *amount in @[@1091, @1092]) {
+        funding.outValue = amount.unsignedLongLongValue;
+        NSError *error = nil;
+        BTTx *tx = [[BTTxBuilder instance] buildTxWithOutputs:prev.outs
+                toAddresses:@[@"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"] amounts:@[amount]
+                changeAddress:nil dynamicFeeBase:1000 isNoPrivKey:YES andError:&error];
+        if (amount.intValue == 1091) {
+            XCTAssertNil(tx);
+            XCTAssertEqual(error.code, ERR_TX_DUST_OUT_CODE);
+        } else {
+            XCTAssertNil(error);
+            XCTAssertEqual(tx.outs.count, 1u);
+            XCTAssertEqual(((BTOut *)tx.outs.firstObject).outValue, 546u);
+        }
+    }
+}
+
+- (void)testMissingChangeAddressOnlyBlocksTransactionsRequiringChange {
+    BTOut *funding = [BTOut new];
+    funding.txHash = [NSMutableData dataWithLength:32];
+    funding.outValue = 100000;
+    funding.outScript = @"76a914000000000000000000000000000000000000000088ac".hexToData;
+    NSArray *to = @[@"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"];
+    NSError *error = nil;
+    BTTxBuilder *builder = [BTTxBuilder instance];
+    XCTAssertNil([builder buildTxWithOutputs:@[funding] toAddresses:to amounts:@[@5460]
+            changeAddress:nil dynamicFeeBase:1000 isNoPrivKey:NO andError:&error]);
+    XCTAssertEqual(error.code, ERR_TX_CAN_NOT_CALCULATE_CODE);
+    XCTAssertNil([builder buildTxWithOutputs:@[funding] toAddresses:to amounts:@[@5460]
+            changeAddress:@"invalid" dynamicFeeBase:1000 isNoPrivKey:YES andError:NULL]);
+    BTTx *sweep = [builder buildTxWithOutputs:@[funding] toAddresses:to amounts:@[@(funding.outValue)]
+            changeAddress:nil dynamicFeeBase:1000 isNoPrivKey:NO andError:NULL];
+    XCTAssertEqual(sweep.outs.count, 1u);
+    XCTAssertTrue(((BTOut *)sweep.outs.firstObject).outScript.length > 0);
+    XCTAssertEqual([BTTxBuilder getAmount:sweep.outs], funding.outValue - 546);
+}
+
+- (void)withTestHDAccount:(void (^)(SegwitTestAccount *, FMDatabaseQueue *))test {
+    BTDatabaseManager *schema = [BTDatabaseManager instance];
+    FMDatabaseQueue *txQueue = schema.getTxDbQueue, *addressQueue = schema.getAddressDbQueue;
+    FMDatabaseQueue *queue = [FMDatabaseQueue databaseQueueWithPath:@":memory:"];
+    [queue inDatabase:^(FMDatabase *db) {
+        for (NSString *key in @[@"txsSql", @"insSql", @"outsSql", @"addressesTxsSql", @"hdAccountSql",
+                                 @"hdAccountSegwitPubSql", @"hdAccountAddressSql"]) {
+            XCTAssertTrue([db executeUpdate:[schema valueForKey:key]]);
+        }
+        BTBIP32Key *key = [[BTBIP32Key alloc] initWithSeed:[NSMutableData dataWithLength:64]];
+        NSString *external = [NSString base58WithData:[key deriveSoftened:7].getPubKeyExtended];
+        NSString *internal = [NSString base58WithData:[key deriveSoftened:8].getPubKeyExtended];
+        XCTAssertTrue(([db executeUpdate:@"insert into hd_account(hd_account_id,encrypt_seed,hd_address,external_pub,internal_pub,is_xrandom) "
+                "values(1,'x','a',?,?,0)", external, internal]));
+    }];
+    @try {
+        [schema setValue:queue forKey:@"txQueue"];
+        [schema setValue:queue forKey:@"addressQueue"];
+        SegwitTestAccount *hot = [SegwitTestAccount new];
+        [hot setValue:@1 forKey:@"hdAccountId"];
+        test(hot, queue);
+    } @finally {
+        [schema setValue:txQueue forKey:@"txQueue"];
+        [schema setValue:addressQueue forKey:@"addressQueue"];
+        [queue close];
+    }
+}
+
+- (void)testHDPaymentsKeepNonBitcoinLimitsAndTheRequestedRate {
+    [self withTestHDAccount:^(SegwitTestAccount *account, FMDatabaseQueue *queue) {
+        NSString *to = @"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+        NSString *change = @"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3";
+        BTTx *prev = [BTTx new];
+        [prev addOutputAddress:change amount:100000];
+        NSString *hash = [NSString base58WithData:prev.toData.SHA256_2];
+        NSString *script = [NSString base58WithData:((BTOut *)prev.outs.firstObject).outScript];
+        [queue inDatabase:^(FMDatabase *db) {
+            XCTAssertTrue(([db executeUpdate:@"insert into txs(tx_hash,block_no) values(?,1)", hash]));
+            XCTAssertTrue(([db executeUpdate:@"insert into outs(tx_hash,out_sn,out_script,out_value,out_status,out_address,hd_account_id) "
+                    "values(?,0,?,100000,0,?,1)", hash, script, change]));
+        }];
+        NSError *error = nil;
+        XCTAssertNil([account newTxToAddress:to withAmount:546 dynamicFeeBase:1000 andError:&error andChangeAddress:change coin:BCC]);
+        XCTAssertEqual(error.code, ERR_TX_DUST_OUT_CODE);
+        BTTx *btc = [account newTxToAddress:to withAmount:546 dynamicFeeBase:1000 andError:NULL andChangeAddress:change coin:BTC];
+        XCTAssertEqual(100000 - [BTTxBuilder getAmount:btc.outs], 546u);
+        BTTx *bcc = [account newTxToAddress:to withAmount:5460 dynamicFeeBase:1000 andError:NULL andChangeAddress:change coin:BCC];
+        XCTAssertEqual(bcc.coin, BCC);
+        XCTAssertEqual(100000 - [BTTxBuilder getAmount:bcc.outs], 1000u);
+        BTTx *sweep = [account newTxToAddress:to withAmount:100000 dynamicFeeBase:1000 andError:NULL andChangeAddress:nil coin:BCC];
+        XCTAssertEqual(sweep.coin, BCC);
+        XCTAssertEqual([BTTxBuilder getAmount:sweep.outs], 99000u);
+        XCTAssertNil([account newTxToAddress:to withAmount:100001 dynamicFeeBase:1000 andError:NULL andChangeAddress:change coin:BCC]);
+    }];
+}
+
+- (void)testSegwitActivationRepairsMissingNextChangeWithoutReplacingOtherRows {
+    [self withTestHDAccount:^(SegwitTestAccount *hot, FMDatabaseQueue *queue) {
+        [queue inDatabase:^(FMDatabase *db) {
+            NSString *failure = [NSString stringWithFormat:@"create trigger miss_change before insert on hd_account_addresses "
+                    "when new.address_index=0 and new.path_type=%d begin select raise(abort,'test'); end", (int)INTERNAL_BIP49_PATH];
+            XCTAssertTrue([db executeUpdate:failure]);
+        }];
+        __block BOOL ready = YES;
+        [hot addSegwitPub:@"test" complete:^(BOOL ok) { ready = ok; }];
+        XCTAssertFalse(ready);
+        XCTAssertNil([hot addressForPath:INTERNAL_BIP49_PATH atIndex:0]);
+        NSString *next = [hot addressForPath:INTERNAL_BIP49_PATH atIndex:1].address;
+        XCTAssertTrue([next hasPrefix:@"3"]);
+        [queue inDatabase:^(FMDatabase *db) { XCTAssertTrue([db executeUpdate:@"drop trigger miss_change"]); }];
+        [hot addSegwitPub:@"test" complete:^(BOOL ok) { ready = ok; }];
+        XCTAssertTrue(ready);
+        XCTAssertTrue([[hot addressForPath:INTERNAL_BIP49_PATH atIndex:0].address hasPrefix:@"3"]);
+        XCTAssertEqualObjects(next, [hot addressForPath:INTERNAL_BIP49_PATH atIndex:1].address);
+        [hot updateIssuedIndex:0 pathType:INTERNAL_BIP49_PATH];
+        [queue inDatabase:^(FMDatabase *db) {
+            XCTAssertTrue(([db executeUpdate:@"delete from hd_account_addresses where address=?", next]));
+        }];
+        ready = NO;
+        [hot addSegwitPub:@"test" complete:^(BOOL ok) { ready = ok; }];
+        XCTAssertTrue(ready);
+        XCTAssertEqual([hot issuedInternalIndexForPathType:INTERNAL_BIP49_PATH], 0);
+        XCTAssertEqualObjects(next, [hot addressForPath:INTERNAL_BIP49_PATH atIndex:1].address);
+    }];
+}
+
+- (void)testSegwitActivationAndTopUpFillHolesBeyondTheNextAddress {
+    [self withTestHDAccount:^(SegwitTestAccount *hot, FMDatabaseQueue *queue) {
+        [queue inDatabase:^(FMDatabase *db) {
+            XCTAssertTrue([db executeUpdate:@"create trigger miss_second before insert on hd_account_addresses "
+                    "when new.address_index=1 begin select raise(abort,'test'); end"]);
+        }];
+        [hot addSegwitPub:@"test" complete:^(BOOL ok) { XCTAssertFalse(ok); }];
+        XCTAssertFalse(hot.hasCompleteSegwitAddresses);
+        NSString *first = [hot addressForPath:INTERNAL_BIP49_PATH atIndex:0].address;
+        XCTAssertTrue(first.length > 0);
+        XCTAssertNil([hot addressForPath:INTERNAL_BIP49_PATH atIndex:1]);
+        XCTAssertNotNil([hot addressForPath:INTERNAL_BIP49_PATH atIndex:2]);
+        [queue inDatabase:^(FMDatabase *db) { XCTAssertTrue([db executeUpdate:@"drop trigger miss_second"]); }];
+        [hot addSegwitPub:@"test" complete:^(BOOL ok) { XCTAssertTrue(ok); }];
+        XCTAssertTrue(hot.hasCompleteSegwitAddresses);
+        NSString *change = [hot addressForPath:INTERNAL_BIP49_PATH atIndex:1].address;
+        NSString *receive = [hot addressForPath:EXTERNAL_BIP49_PATH atIndex:1].address;
+        XCTAssertTrue(change.length > 0 && receive.length > 0);
+        [queue inDatabase:^(FMDatabase *db) {
+            XCTAssertTrue([db executeUpdate:@"delete from hd_account_addresses where address_index=1"]);
+        }];
+        [hot updateIssuedIndex:0 pathType:INTERNAL_BIP49_PATH];
+        [hot supplyEnoughKeys:YES];
+        XCTAssertTrue(hot.hasCompleteSegwitAddresses);
+        XCTAssertEqualObjects(change, [hot getNewChangeAddressForPathType:INTERNAL_BIP49_PATH]);
+        XCTAssertEqualObjects(receive, [hot addressForPath:EXTERNAL_BIP49_PATH atIndex:1].address);
+        XCTAssertEqualObjects(first, [hot addressForPath:INTERNAL_BIP49_PATH atIndex:0].address);
+        XCTAssertTrue([hot addressForPath:INTERNAL_BIP49_PATH atIndex:0].isIssued);
+    }];
+}
+
+- (void)testOnlyLegacyMonitoredAccountsUseRegularChangeForSegwitPreference {
+    [self withTestHDAccount:^(SegwitTestAccount *account, FMDatabaseQueue *queue) {
+        [account supplyEnoughKeys:YES];
+        [account updateIssuedIndex:0 pathType:INTERNAL_ROOT_PATH];
+        NSString *legacy = [account addressForPath:INTERNAL_ROOT_PATH atIndex:1].address;
+        XCTAssertTrue([legacy hasPrefix:@"1"]);
+        XCTAssertFalse(account.hasPrivKey);
+        XCTAssertEqualObjects([account getNewChangeAddressForPathType:INTERNAL_BIP49_PATH], legacy);
+        [account setValue:@YES forKey:@"hasSeed"];
+        XCTAssertNil([account getNewChangeAddressForPathType:INTERNAL_BIP49_PATH]);
+        [account addSegwitPub:@"test" complete:^(BOOL ok) { XCTAssertTrue(ok); }];
+        [account setValue:@NO forKey:@"hasSeed"];
+        XCTAssertTrue([[account getNewChangeAddressForPathType:INTERNAL_BIP49_PATH] hasPrefix:@"3"]);
+        [queue inDatabase:^(FMDatabase *db) {
+            XCTAssertTrue(([db executeUpdate:@"delete from hd_account_addresses where path_type=?", @(INTERNAL_BIP49_PATH)]));
+        }];
+        XCTAssertNil([account getNewChangeAddressForPathType:INTERNAL_BIP49_PATH]);
+    }];
+}
+
+- (void)testRepairRefreshesTheReceivingFilterButRoutineTopUpsDoNot {
+    [self withTestHDAccount:^(SegwitTestAccount *account, FMDatabaseQueue *queue) {
+        [account addSegwitPub:@"test" complete:^(BOOL ok) { XCTAssertTrue(ok); }];
+        NSString *missing = [account addressForPath:EXTERNAL_BIP49_PATH atIndex:1].address;
+        [queue inDatabase:^(FMDatabase *db) {
+            XCTAssertTrue(([db executeUpdate:@"delete from hd_account_addresses where address=?", missing]));
+        }];
+        DiscoveryTestManager *manager = [DiscoveryTestManager new];
+        manager.running = YES;
+        DiscoveryTestPeer *peer = [[DiscoveryTestPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:0];
+        [peer setValue:@(BTPeerStatusConnected) forKey:@"status"];
+        peer.messages = [NSMutableArray array];
+        [[manager valueForKey:@"mutableConnectedPeers"] addObject:peer];
+        Method instance = class_getClassMethod(BTPeerManager.class, @selector(instance));
+        IMP stub = imp_implementationWithBlock(^id(id receiver) { return manager; });
+        IMP original = method_setImplementation(instance, stub);
+        @try {
+            XCTAssertTrue([account requestNewReceivingAddress:EXTERNAL_BIP49_PATH]);
+            [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+            XCTAssertEqualObjects([account addressForPath:EXTERNAL_BIP49_PATH], missing);
+            XCTAssertEqualObjects(peer.messages, (@[@"01".hexToData, @"mempool"]));
+            [peer.messages removeAllObjects];
+            XCTAssertTrue([account requestNewReceivingAddress:EXTERNAL_BIP49_PATH]);
+            [account supplyEnoughKeys:YES];
+            [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+            XCTAssertEqual(peer.messages.count, 0u);
+
+            // If one insert fails, the next successfully restored address can still be displayed.
+            NSString *next = [account addressForPath:EXTERNAL_BIP49_PATH atIndex:4].address;
+            [queue inDatabase:^(FMDatabase *db) {
+                XCTAssertTrue(([db executeUpdate:@"delete from hd_account_addresses where path_type=? and address_index in (3,4)",
+                        @(EXTERNAL_BIP49_PATH)]));
+                XCTAssertTrue([db executeUpdate:@"create trigger miss_third before insert on hd_account_addresses "
+                        "when new.address_index=3 begin select raise(abort,'test'); end"]);
+            }];
+            XCTAssertTrue([account requestNewReceivingAddress:EXTERNAL_BIP49_PATH]);
+            [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+            XCTAssertEqualObjects([account addressForPath:EXTERNAL_BIP49_PATH], next);
+            XCTAssertEqual(peer.messages.count, 2u);
+            [peer.messages removeAllObjects];
+            [account supplyEnoughKeys:YES];
+            [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+            XCTAssertEqual(peer.messages.count, 0u);
+        } @finally {
+            method_setImplementation(instance, original);
+            imp_removeBlock(stub);
+        }
+    }];
+}
+
+- (void)testNewAddressesRefreshOnlyLivePeersAndResetInventory {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    manager.running = YES;
+    DiscoveryTestPeer *live = [[DiscoveryTestPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:0];
+    DiscoveryTestPeer *pending = [[DiscoveryTestPeer alloc] initWithAddress:2 port:8333 timestamp:0 services:0];
+    [live setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    [pending setValue:@(BTPeerStatusConnecting) forKey:@"status"];
+    live.messages = [NSMutableArray array];
+    pending.messages = [NSMutableArray array];
+    NSMutableOrderedSet *known = [NSMutableOrderedSet orderedSetWithObject:@"00".hexToData];
+    [live setValue:known forKey:@"knownTxHashes"];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObjectsFromArray:@[live, pending]];
+    [manager refreshBloomFilterAndMempool];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects(live.messages, (@[@"01".hexToData, @"mempool"]));
+    XCTAssertEqual(known.count, 0u);
+    XCTAssertEqual(pending.messages.count, 0u);
+    manager.running = NO;
+    [manager refreshBloomFilterAndMempool];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(live.messages.count, 2u);
+}
+
+- (void)testEmptyDiscoveryRetriesWithoutClearingPeersAndStops {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    manager.retry = [self expectationWithDescription:@"automatic discovery retry"];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.searches, 1u);
+    XCTAssertEqualObjects([manager valueForKey:@"reconnectDelay"], @5);
+    [self waitForExpectationsWithTimeout:9 handler:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects([manager valueForKey:@"reconnectDelay"], @10);
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertNil([manager valueForKey:@"reconnectRetry"]);
+    XCTAssertFalse(manager.running);
+}
+
+- (void)testForegroundRetryAfterFailureLimitAndLastNonDownloadPeerDisconnect {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    manager.running = YES;
+    [manager setValue:@YES forKey:@"connected"];
+    DiscoveryTestPeer *peer = [[DiscoveryTestPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:0];
+    DiscoveryTestPeer *other = [[DiscoveryTestPeer alloc] initWithAddress:2 port:8333 timestamp:0 services:0];
+    [other setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObjectsFromArray:@[peer, other]];
+    [manager peer:peer disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertTrue(manager.connected);
+    [manager setValue:@(MAX_CONNECT_FAILURE_COUNT - 1) forKey:@"connectFailure"];
+    [other disconnectPeer];
+    XCTAssertFalse(manager.connected);
+    [manager peer:other disconnectedWithError:[NSError errorWithDomain:NSPOSIXErrorDomain code:1 userInfo:nil]];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertFalse(manager.connected);
+    XCTAssertNil(manager.blocksRemainingForSend);
+    XCTAssertNotNil([manager valueForKey:@"reconnectRetry"]);
+    NSUInteger searches = manager.searches;
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.searches, searches + 1);
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testRepeatedResumeCoalescesAndIgnoresDiscoveryFromStoppedSession {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    manager.pendingLimits = [NSMutableArray array];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    [manager start];
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.pendingLimits.count, 1u);
+    [manager stop];
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.pendingLimits.count, 2u);
+    void (^stale)(int) = manager.pendingLimits.firstObject;
+    void (^fresh)(int) = manager.pendingLimits.lastObject;
+    manager.pendingLimits = nil;
+    if (stale) stale(2);
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.searches, 0u);
+    if (fresh) fresh(2);
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.searches, 1u);
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testLateDisconnectDoesNotRemoveReplacementAtSameIP {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    manager.running = YES;
+    DiscoveryTestPeer *old = [[DiscoveryTestPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:0];
+    DiscoveryTestPeer *live = [[DiscoveryTestPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:0];
+    [live setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObject:live];
+    manager.downloadPeer = live;
+    [manager setValue:@YES forKey:@"connected"];
+    [manager peer:old disconnectedWithError:nil];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.connectedPeers.anyObject, live);
+    XCTAssertEqual(manager.downloadPeer, live);
+    XCTAssertTrue(manager.connected);
+    XCTAssertEqual(manager.searches, 0u);
 }
 
 // Consecutive BTC mainnet headers at 977760–977762.
@@ -1138,6 +1715,27 @@ static const uint32_t fixtureHeight = 977760;
     XCTAssertEqual(standby.requests, requests + 1);
     XCTAssertEqualObjects(manager.blocksRemainingForSend, @0);
     [standby setValue:nil forKey:@"runLoop"];
+}
+
+- (void)testLateDisconnectOnlyClearsRolesHeldByTheOldInstance {
+    for (NSString *role in @[@"downloadPeer", @"refreshingStandby"]) {
+        HeaderTestManager *manager = [self managerWithVerifiedTipAtIndex:1];
+        manager.alreadySynced = YES;
+        HeaderTestPeer *live = manager.connectedPeers.anyObject;
+        HeaderTestPeer *old = [self startPeerAtHeight:977762];
+        [old acceptMainnetHeaders:[self wireHeaders:self.headers]];
+        [old disconnectPeer];
+        XCTAssertEqualObjects(old, live);
+        [manager setValue:old forKey:role];
+        manager.synchronizing = manager.downloadPeer == old;
+        XCTAssertEqualObjects(manager.blocksRemainingForSend, @1);
+        [manager peer:old disconnectedWithError:nil];
+        [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+        XCTAssertNil([manager valueForKey:role]);
+        XCTAssertFalse(manager.synchronizing);
+        XCTAssertEqual(manager.connectedPeers.anyObject, live);
+        XCTAssertEqualObjects(manager.blocksRemainingForSend, @0);
+    }
 }
 
 - (void)testDisconnectedPeerWorkDoesNotPermanentlyBlockMatchingTip {

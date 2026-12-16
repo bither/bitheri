@@ -86,6 +86,22 @@
     return count;
 }
 
+- (NSIndexSet *)missingAddressIndexesForHDAccountId:(int)hdAccountId pathType:(PathType)path range:(NSRange)range {
+    __block NSMutableIndexSet *missing = nil;
+    [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
+        NSString *sql = @"select address_index from hd_account_addresses where hd_account_id=? and path_type=? "
+                "and address_index>=? and address_index<?";
+        FMResultSet *rows = [db executeQuery:sql, @(hdAccountId), @(path), @(range.location), @(NSMaxRange(range))];
+        if (!rows) return;
+        missing = [NSMutableIndexSet indexSetWithIndexesInRange:range];
+        NSError *error = nil;
+        while ([rows nextWithError:&error]) [missing removeIndex:[rows intForColumnIndex:0]];
+        if (error) missing = nil;
+        [rows close];
+    }];
+    return missing;
+}
+
 - (void)updateIssuedByHDAccountId:(int)hdAccountId pathType:(PathType)pathType index:(int)index;{
     [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
         NSString *sql = @"update hd_account_addresses set is_issued=? where path_type=? and address_index<=? and hd_account_id=?";

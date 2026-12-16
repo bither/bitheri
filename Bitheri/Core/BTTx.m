@@ -1247,7 +1247,7 @@
 
 - (BOOL)hasDustOut; {
     for (BTOut *out in self.outs) {
-        if (out.outValue <= TX_MIN_OUTPUT_AMOUNT) {
+        if (out.outValue < TX_MIN_OUTPUT_AMOUNT) {
             return YES;
         }
     }
@@ -1284,7 +1284,7 @@
     }
     
     for (BTOut *out in self.outs) {
-        if (out.outValue < TX_MIN_OUTPUT_AMOUNT) return TX_UNCONFIRMED;
+        if (out.outValue < TX_LEGACY_MIN_OUTPUT_AMOUNT) return TX_UNCONFIRMED;
     }
     
     uint64_t amountTotal = 0, amountsByHeights = 0;

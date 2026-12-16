@@ -63,6 +63,8 @@
 
 - (void)initAddress;
 
+- (void)refreshBloomFilterAndMempool;
+
 - (void)start;
 
 - (void)stop;

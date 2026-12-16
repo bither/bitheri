@@ -34,6 +34,8 @@
 
 - (int)getGeneratedAddressCountByHDAccountId:(int)hdAccountId pathType:(PathType)pathType;
 
+- (NSIndexSet *)missingAddressIndexesForHDAccountId:(int)hdAccountId pathType:(PathType)path range:(NSRange)range;
+
 - (void)updateIssuedByHDAccountId:(int)hdAccountId pathType:(PathType)pathType index:(int)index;
 
 - (NSString *)getExternalAddress:(int)hdAccountId path:(PathType)type;

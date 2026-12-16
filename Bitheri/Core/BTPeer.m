@@ -40,7 +40,6 @@
 #import "BTTx.h"
 #import "BTBlock.h"
 #import <arpa/inet.h>
-#import "Reachability.h"
 #import "BTSettings.h"
 #import "BTPeerProvider.h"
 #import "BTTxProvider.h"
@@ -177,8 +176,6 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 @property(nonatomic, strong) NSOutputStream *outputStream;
 @property(nonatomic, strong) NSMutableData *msgHeader, *msgPayload, *outputBuffer;
 @property(nonatomic, assign) BOOL sentVerAck, gotVerAck;
-@property(nonatomic, strong) Reachability *reachability;
-@property(nonatomic, strong) id reachabilityObserver;
 @property(nonatomic, assign) uint64_t localNonce;
 @property(nonatomic, assign) NSTimeInterval startTime;
 @property(nonatomic, strong) BTBlock *currentBlock;
@@ -211,8 +208,6 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 }
 
 - (void)dealloc {
-    [self.reachability stopNotifier];
-    if (self.reachabilityObserver) [[NSNotificationCenter defaultCenter] removeObserver:self.reachabilityObserver];
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
 }
 
@@ -246,25 +241,7 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 - (void)connectPeer {
     if (self.status != BTPeerStatusDisconnected) return;
 
-    if (!self.reachability) self.reachability = [Reachability reachabilityWithHostname:self.host];
-
-    if (!_restoreCompletion && self.reachability.currentReachabilityStatus == NotReachable) { // delay connect until network is reachable
-        if (self.reachabilityObserver) return;
-
-        self.reachabilityObserver =
-                [[NSNotificationCenter defaultCenter] addObserverForName:kReachabilityChangedNotification
-                                                                  object:self.reachability queue:nil usingBlock:^(NSNotification *note) {
-                            if (self.reachability.currentReachabilityStatus != NotReachable) [self connectPeer];
-                        }];
-
-        [self.reachability startNotifier];
-    }
-    else if (self.reachabilityObserver) {
-        [self.reachability stopNotifier];
-        [[NSNotificationCenter defaultCenter] removeObserver:self.reachabilityObserver];
-        self.reachabilityObserver = nil;
-    }
-
+    // The manager owns retries. A per-socket observer could reopen a discarded peer.
     self.sentVerAck = self.gotVerAck = NO;
     _suggestedCheckpoint = nil;
     _verifiedTip = nil;
@@ -312,10 +289,10 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
         self.inputStream.delegate = self.outputStream.delegate = self;
 
         self.runLoop = [NSRunLoop currentRunLoop];
+        if (self.status != BTPeerStatusConnecting) return; // stopped before the socket queue ran
         [self.inputStream scheduleInRunLoop:self.runLoop forMode:NSRunLoopCommonModes];
         [self.outputStream scheduleInRunLoop:self.runLoop forMode:NSRunLoopCommonModes];
 
-        // after the reachablity check, the radios should be warmed up and we can set a short socket connect timeout
         [self checkTimeOut];
 
         [self.inputStream open];
@@ -966,6 +943,16 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
     _bloomFilterSent = YES;
 }
 
+- (void)refreshBloomFilterAndMempool:(NSData *)filter {
+    if (self.status != BTPeerStatusConnected || !filter.length) return;
+    // Transactions seen before the wallet added addresses may now match.
+    @synchronized (self.knownTxHashes) {
+        [self.knownTxHashes removeAllObjects];
+    }
+    [self sendFilterLoadMessage:filter];
+    [self sendMemPoolMessage];
+}
+
 - (void)sendMemPoolMessage {
     [self sendMessage:[NSData data] type:MSG_MEMPOOL];
 }
@@ -1054,7 +1041,9 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
     [msg appendUInt32:[self isWitnessSupported] ? witness_tx : tx];
     [msg appendData:txHash];
     [self sendMessage:msg type:MSG_INV];
-    [self.knownTxHashes addObject:txHash];
+    @synchronized (self.knownTxHashes) {
+        [self.knownTxHashes addObject:txHash];
+    }
 }
 
 - (void)sendGetDataMessageWithTxHashes:(NSArray *)txHashes andBlockHashes:(NSArray *)blockHashes {
@@ -1377,8 +1366,10 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
         }
     }
 #endif
-    [txHashes minusOrderedSet:self.knownTxHashes];
-    [self.knownTxHashes unionOrderedSet:txHashes];
+    @synchronized (self.knownTxHashes) {
+        [txHashes minusOrderedSet:self.knownTxHashes];
+        [self.knownTxHashes unionOrderedSet:txHashes];
+    }
     if (self.checkingMainnetHeaders) {
         if (txHashes.count) [self sendGetDataMessageWithTxHashes:txHashes.array andBlockHashes:@[]];
         return;

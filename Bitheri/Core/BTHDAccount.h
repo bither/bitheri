@@ -119,6 +119,8 @@
 
 - (void)addSegwitPub:(NSString *)password complete:(void (^)(BOOL))complete;
 
+- (BOOL)hasCompleteSegwitAddresses;
+
 - (NSData *)getExternalPub:(PathType)pathType;
 
 - (NSData *)getInternalPub:(PathType)pathType;

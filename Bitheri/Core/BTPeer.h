@@ -141,6 +141,8 @@ typedef enum {
 //- (void)sendMessage:(NSData *)message type:(NSString *)type;
 - (void)sendFilterLoadMessage:(NSData *)filter;
 
+- (void)refreshBloomFilterAndMempool:(NSData *)filter;
+
 - (void)sendMemPoolMessage;
 
 - (void)sendGetAddrMessage;

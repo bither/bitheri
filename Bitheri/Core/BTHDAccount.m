@@ -28,6 +28,8 @@
 #import "BTBlockChain.h"
 #import "BTHDAccountProvider.h"
 #import "BTAddressManager.h"
+#import "BTPeerManager.h"
+#import "NSString+Base58.h"
 
 #define kBTHDAccountLookAheadSize (100)
 #define kGenerationInitialProgress (0.02)
@@ -303,6 +305,48 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
     [[BTHDAccountAddressProvider instance] deleteHDAccountAddress:_hdAccountId];
 }
 
+// A partial write can leave holes even when the next address exists.
+- (NSIndexSet *)missingSegwitIndexesForPath:(PathType)path {
+    BTHDAccountAddressProvider *addresses = [BTHDAccountAddressProvider instance];
+    NSInteger issued = [addresses getIssuedIndexByHDAccountId:_hdAccountId pathType:path];
+    if (issued < -1 || issued > INT_MAX - kBTHDAccountLookAheadSize) return nil;
+    return [addresses missingAddressIndexesForHDAccountId:_hdAccountId pathType:path
+            range:NSMakeRange(issued + 1, kBTHDAccountLookAheadSize)];
+}
+
+- (BOOL)hasSegwitAddressesForPath:(PathType)path {
+    NSIndexSet *missing = [self missingSegwitIndexesForPath:path];
+    if (!missing || missing.count) return NO;
+    NSInteger next = [[BTHDAccountAddressProvider instance] getIssuedIndexByHDAccountId:_hdAccountId pathType:path] + 1;
+    return [self addressForPath:path atIndex:next].address.isValidBitcoinAddress;
+}
+
+- (BOOL)hasCompleteSegwitAddresses {
+    return [self hasSegwitAddressesForPath:EXTERNAL_BIP49_PATH] &&
+            [self hasSegwitAddressesForPath:INTERNAL_BIP49_PATH];
+}
+
+- (NSArray<BTHDAccountAddress *> *)fillSegwitAddressesForPath:(PathType)path extendedPub:(NSData *)extendedPub synced:(BOOL)synced {
+    if (extendedPub.length != 65) return nil;
+    NSIndexSet *missing = [self missingSegwitIndexesForPath:path];
+    if (!missing.count) return nil;
+    BTBIP32Key *root = [[BTBIP32Key alloc] initWithMasterPubKey:extendedPub];
+    NSMutableArray *batch = [NSMutableArray arrayWithCapacity:missing.count];
+    [missing enumerateIndexesUsingBlock:^(NSUInteger index, BOOL *stop) {
+        NSData *pub = [root deriveSoftened:(uint32_t)index].pubKey;
+        if (pub.length != 33) {
+            *stop = YES;
+            return;
+        }
+        BTHDAccountAddress *address = [[BTHDAccountAddress alloc] initWithPub:pub path:path index:(int)index andSyncedComplete:synced];
+        address.hdAccountId = self.hdAccountId;
+        [batch addObject:address];
+    }];
+    if (batch.count != missing.count) return nil;
+    [[BTHDAccountAddressProvider instance] addAddress:batch];
+    return batch;
+}
+
 - (void)addSegwitPub:(NSString *)password complete:(void (^)(BOOL))complete {
     BTHDAccountProvider *provider = [BTHDAccountProvider instance];
     if (![provider getHDAccountEncryptSeed:_hdAccountId]) {
@@ -311,10 +355,11 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
         }
         return;
     }
-    if ([provider getSegwitExternalPub:_hdAccountId] && [provider getSegwitInternalPub:_hdAccountId]) {
-        if (complete) {
-            complete(true);
-        }
+    // The public keys and the two BIP49 address batches are persisted separately.
+    NSData *externalPub = [provider getSegwitExternalPub:_hdAccountId];
+    NSData *internalPub = [provider getSegwitInternalPub:_hdAccountId];
+    if (externalPub.length == 65 && internalPub.length == 65 && [self hasCompleteSegwitAddresses]) {
+        if (complete) complete(YES);
         return;
     }
     BTBIP32Key *master = [self masterKey:password];
@@ -327,32 +372,25 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
     BTBIP32Key *accountPurpose49Key = [self getAccount:master withPurposePathLevel:P2SHP2WPKH];
     BTBIP32Key *externalBIP49Key = [self getChainRootKeyFromAccount:accountPurpose49Key withPathType:EXTERNAL_ROOT_PATH];
     BTBIP32Key *internalBIP49Key = [self getChainRootKeyFromAccount:accountPurpose49Key withPathType:INTERNAL_ROOT_PATH];
-    [provider addHDAccountSegwitPubForHDAccountId:_hdAccountId segwitExternalPub:externalBIP49Key.getPubKeyExtended segwitInternalPub:internalBIP49Key.getPubKeyExtended];
-    NSMutableArray *externalSegwitAddresses = [[NSMutableArray alloc] initWithCapacity:kBTHDAccountLookAheadSize];
-    NSMutableArray *internalSegwitAddresses = [[NSMutableArray alloc] initWithCapacity:kBTHDAccountLookAheadSize];
-    
-    for (uint i = 0; i < kBTHDAccountLookAheadSize; i++) {
-        NSData *subSegwitExternalPub = [externalBIP49Key deriveSoftened:i].pubKey;
-        BTHDAccountAddress *externalSegwitAddress = [[BTHDAccountAddress alloc] initWithPub:subSegwitExternalPub path:EXTERNAL_BIP49_PATH index:i andSyncedComplete:[self isSyncComplete]];
-        [externalSegwitAddresses addObject:externalSegwitAddress];
-        
-        NSData *subSegwitInternalPub = [internalBIP49Key deriveSoftened:i].pubKey;
-        BTHDAccountAddress *internalSegwitAddress = [[BTHDAccountAddress alloc] initWithPub:subSegwitInternalPub path:INTERNAL_BIP49_PATH index:i andSyncedComplete:[self isSyncComplete]];
-        [internalSegwitAddresses addObject:internalSegwitAddress];
+    if (!externalPub && !internalPub) {
+        [provider addHDAccountSegwitPubForHDAccountId:_hdAccountId segwitExternalPub:externalBIP49Key.getPubKeyExtended segwitInternalPub:internalBIP49Key.getPubKeyExtended];
     }
-    for (BTHDAccountAddress *each in externalSegwitAddresses) {
-        each.hdAccountId = _hdAccountId;
+    // On a retry, only fill the missing batch if both stored keys match this account.
+    if (![[provider getSegwitExternalPub:_hdAccountId] isEqualToData:externalBIP49Key.getPubKeyExtended] ||
+        ![[provider getSegwitInternalPub:_hdAccountId] isEqualToData:internalBIP49Key.getPubKeyExtended]) {
+        [externalBIP49Key wipe];
+        [internalBIP49Key wipe];
+        if (complete) complete(NO);
+        return;
     }
-    for (BTHDAccountAddress *each in internalSegwitAddresses) {
-        each.hdAccountId = _hdAccountId;
-    }
-    [[BTHDAccountAddressProvider instance] addAddress:externalSegwitAddresses];
-    [[BTHDAccountAddressProvider instance] addAddress:internalSegwitAddresses];
+    BOOL synced = [self isSyncComplete];
+    [self fillSegwitAddressesForPath:EXTERNAL_BIP49_PATH extendedPub:externalBIP49Key.getPubKeyExtended synced:synced];
+    [self fillSegwitAddressesForPath:INTERNAL_BIP49_PATH extendedPub:internalBIP49Key.getPubKeyExtended synced:synced];
     [externalBIP49Key wipe];
     [internalBIP49Key wipe];
-    if (complete) {
-        complete(true);
-    }
+    BOOL ready = [self hasCompleteSegwitAddresses];
+    if (ready) [[BTPeerManager instance] refreshBloomFilterAndMempool];
+    if (complete) complete(ready);
 }
 
 + (BOOL)isRepeatHD:(NSString *)firstAddress {
@@ -394,12 +432,7 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
     } else {
         outs = [[BTHDAccountAddressProvider instance] getUnspendOutByHDAccount:self.hdAccountId];
     }
-    BTTx *tx = [[BTTxBuilder instance] buildTxWithOutputs:outs toAddresses:toAddresses amounts:amounts changeAddress:changeAddress dynamicFeeBase:dynamicFeeBase isNoPrivKey:true andError:error];
-    if (error && !tx) {
-        return nil;
-    }
-    tx.coin = coin;
-    return tx;
+    return [[BTTxBuilder instance] buildTxWithOutputs:outs toAddresses:toAddresses amounts:amounts changeAddress:changeAddress dynamicFeeBase:dynamicFeeBase isNoPrivKey:true andError:error coin:coin];
 }
 
 - (NSArray *)newSplitCoinTxsToAddresses:(NSArray *)toAddresses withAmounts:(NSArray *)amounts andError:(NSError **)error andChangeAddress:(NSString *)changeAddress coin:(Coin)coin {
@@ -441,11 +474,10 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
     } else {
         outs = [[BTHDAccountAddressProvider instance] getUnspendOutByHDAccount:self.hdAccountId];
     }
-    BTTx *tx = [[BTTxBuilder instance] buildTxWithOutputs:outs toAddresses:toAddresses amounts:amounts changeAddress:changeAddress dynamicFeeBase:dynamicFeeBase isNoPrivKey:false andError:error];
-    if (error && !tx) {
+    BTTx *tx = [[BTTxBuilder instance] buildTxWithOutputs:outs toAddresses:toAddresses amounts:amounts changeAddress:changeAddress dynamicFeeBase:dynamicFeeBase isNoPrivKey:false andError:error coin:coin];
+    if (!tx) {
         return nil;
     }
-    tx.coin = coin;
     NSArray *signingAddresses = [self getSigningAddressesForInputs:tx.ins];
     BTBIP32Key *master = [self masterKey:password];
     if (!master) {
@@ -659,22 +691,22 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
         [self supplyNewInternalKeyForCount:lackOfInternal pathType:internalPath andSyncedComplete:isSyncedComplete];
     }
     
-    PathType segwitExternalPath = EXTERNAL_BIP49_PATH;
-    if ([self getExternalPub:segwitExternalPath]) {
-        NSInteger lackOfSegwitExternal = [self issuedExternalIndexForPathType:segwitExternalPath] + 1 + kBTHDAccountLookAheadSize - [self allGeneratedExternalAddressCountForPathType:segwitExternalPath];
-        if (lackOfSegwitExternal > 0) {
-            [self supplyNewExternalKeyForCount:lackOfSegwitExternal pathType:segwitExternalPath andSyncedComplete:isSyncedComplete];
+    NSArray *receiving = [self fillSegwitAddressesForPath:EXTERNAL_BIP49_PATH
+            extendedPub:[self getExternalPub:EXTERNAL_BIP49_PATH] synced:isSyncedComplete];
+    [self fillSegwitAddressesForPath:INTERNAL_BIP49_PATH extendedPub:[self getInternalPub:INTERNAL_BIP49_PATH] synced:isSyncedComplete];
+
+    // Skip the routine look-ahead append. A partially written batch can still repair a receiving address.
+    if (receiving.count) {
+        NSInteger tail = [self issuedExternalIndexForPathType:EXTERNAL_BIP49_PATH] + kBTHDAccountLookAheadSize;
+        for (BTHDAccountAddress *address in receiving) {
+            if (address.index >= tail) break;
+            if ([[self addressForPath:EXTERNAL_BIP49_PATH atIndex:address.index].address isEqualToString:address.address]) {
+                [[BTPeerManager instance] refreshBloomFilterAndMempool];
+                break;
+            }
         }
     }
-    
-    PathType segwitInternalPath = INTERNAL_BIP49_PATH;
-    if ([self getInternalPub:segwitInternalPath]) {
-        NSInteger lackOfSegwitInternal = [self issuedInternalIndexForPathType:segwitInternalPath] + 1 + kBTHDAccountLookAheadSize - [self allGeneratedInternalAddressCountForPathType:segwitInternalPath];
-        if (lackOfSegwitInternal > 0) {
-            [self supplyNewInternalKeyForCount:lackOfSegwitInternal pathType:segwitInternalPath andSyncedComplete:isSyncedComplete];
-        }
-    }
-    
+
     if (paymentAddressChanged) {
         [[NSNotificationCenter defaultCenter] postNotificationName:kHDAccountPaymentAddressChangedNotification object:[self addressForPath:[self getCurrentExternalPathType]] userInfo:@{kHDAccountPaymentAddressChangedNotificationFirstAdding : @(NO)}];
     }
@@ -946,6 +978,11 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
 }
 
 - (NSString *)getNewChangeAddressForPathType:(PathType)pathType {
+    // The app's address preference also applies to older watch-only accounts without BIP49 keys.
+    if (pathType == INTERNAL_BIP49_PATH && !self.hasPrivKey &&
+            ![self getInternalPub:INTERNAL_BIP49_PATH] && ![self getExternalPub:EXTERNAL_BIP49_PATH]) {
+        pathType = INTERNAL_ROOT_PATH;
+    }
     return [self addressForPath:pathType atIndex:[self issuedExternalIndexForPathType:pathType] + 1].address;
 }
 

@@ -26,6 +26,15 @@
 #import "BTAddress.h"
 #import "BTMinerFeeUtil.h"
 
+static uint64_t minimumOutputForCoin(Coin coin) {
+    return coin == BTC ? TX_MIN_OUTPUT_AMOUNT : TX_LEGACY_MIN_OUTPUT_AMOUNT;
+}
+
+static uint64_t finalMinerFeeForCoin(uint64_t fee, BOOL isNoPrivKey, Coin coin) {
+    if (coin != BTC) fee = MAX(fee, 1000llu);
+    return [BTMinerFeeUtil getFinalMinerFee:fee isNoPrivKey:isNoPrivKey];
+}
+
 @implementation BTTxBuilder {
     BTTxBuilderEmptyWallet *emptyWallet;
     NSArray *txBuilders;
@@ -93,29 +102,41 @@
 }
 
 - (BTTx *)buildTxWithOutputs:(NSArray *)unspendOuts toAddresses:(NSArray *)addresses amounts:(NSArray *)amounts changeAddress:(NSString *)changeAddress dynamicFeeBase:(uint64_t)dynamicFeeBase isNoPrivKey:(BOOL)isNoPrivKey andError:(NSError **)error {
+    return [self buildTxWithOutputs:unspendOuts toAddresses:addresses amounts:amounts changeAddress:changeAddress
+                   dynamicFeeBase:dynamicFeeBase isNoPrivKey:isNoPrivKey andError:error coin:BTC];
+}
+
+- (BTTx *)buildTxWithOutputs:(NSArray *)unspendOuts toAddresses:(NSArray *)addresses amounts:(NSArray *)amounts changeAddress:(NSString *)changeAddress dynamicFeeBase:(uint64_t)dynamicFeeBase isNoPrivKey:(BOOL)isNoPrivKey andError:(NSError **)error coin:(Coin)coin {
     uint64_t value = 0;
     for (NSNumber *amount in amounts) {
         value += [amount unsignedLongLongValue];
     }
 
     if (value > [BTTxBuilder getAmount:unspendOuts]) {
-        *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_NOT_ENOUGH_MONEY_CODE
+        if (error) *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_NOT_ENOUGH_MONEY_CODE
                                  userInfo:@{ERR_TX_NOT_ENOUGH_MONEY_LACK : @(value - [BTTxBuilder getAmount:unspendOuts])}];
         return nil;
     }
 
-    BTTx *emptyWalletTx = [emptyWallet buildTxWithOutputs:unspendOuts toAddresses:addresses amounts:amounts changeAddress:changeAddress dynamicFeeBase:dynamicFeeBase isNoPrivKey:isNoPrivKey andTx:[BTTxBuilder prepareTxWithAmounts:amounts andAddresses:addresses] coin:BTC];
+    // HD payments use the requested rate or the wallet default. Split transactions use their own rates.
+    uint64_t feeBase = dynamicFeeBase ?: [BTSettings instance].feeBase;
+    BTTx *emptyWalletTx = [emptyWallet buildTxWithOutputs:unspendOuts toAddresses:addresses amounts:amounts changeAddress:changeAddress dynamicFeeBase:feeBase isNoPrivKey:isNoPrivKey andTx:[BTTxBuilder prepareTxWithAmounts:amounts andAddresses:addresses] coin:coin];
     if (emptyWalletTx != nil && [BTTxBuilder estimationTxSizeWithSelectUnspentOuts:unspendOuts andOutCount:emptyWalletTx.outs.count] <= TX_MAX_SIZE) {
+        if (coin == BTC && emptyWalletTx.hasDustOut) {
+            if (error) *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_DUST_OUT_CODE userInfo:nil];
+            return nil;
+        }
+        emptyWalletTx.coin = coin;
         return emptyWalletTx;
     } else if (emptyWalletTx != nil) {
-        *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_MAX_SIZE_CODE userInfo:nil];
+        if (error) *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_MAX_SIZE_CODE userInfo:nil];
         return nil;
     }
 
     // check min out put
     for (NSNumber *amount in amounts) {
-        if ([amount unsignedLongLongValue] < TX_MIN_OUTPUT_AMOUNT) {
-            *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_DUST_OUT_CODE userInfo:nil];
+        if ([amount unsignedLongLongValue] < minimumOutputForCoin(coin)) {
+            if (error) *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_DUST_OUT_CODE userInfo:nil];
             return nil;
         }
     }
@@ -123,8 +144,9 @@
     BOOL mayTxMaxSize = NO;
     NSMutableArray *txs = [NSMutableArray new];
     for (NSObject <BTTxBuilderProtocol> *builder in txBuilders) {
-        BTTx *tx = [builder buildTxWithOutputs:unspendOuts toAddresses:addresses amounts:amounts changeAddress:changeAddress dynamicFeeBase:dynamicFeeBase isNoPrivKey:isNoPrivKey andTx:[BTTxBuilder prepareTxWithAmounts:amounts andAddresses:addresses] coin:BTC];
-        if (tx != nil && [BTTxBuilder estimationTxSizeWithSelectUnspentOuts:unspendOuts andOutCount:tx.outs.count] <= TX_MAX_SIZE) {
+        BTTx *tx = [builder buildTxWithOutputs:unspendOuts toAddresses:addresses amounts:amounts changeAddress:changeAddress dynamicFeeBase:feeBase isNoPrivKey:isNoPrivKey andTx:[BTTxBuilder prepareTxWithAmounts:amounts andAddresses:addresses] coin:coin];
+        if (tx != nil && tx.estimationTxSize > 0 && tx.estimationTxSize <= TX_MAX_SIZE) {
+            tx.coin = coin;
             [txs addObject:tx];
         } else if (tx != nil) {
             mayTxMaxSize = YES;
@@ -136,11 +158,11 @@
         // choose the best tx
         return txs[0];
     } else if (mayTxMaxSize) {
-        *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_MAX_SIZE_CODE userInfo:nil];
+        if (error) *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_MAX_SIZE_CODE userInfo:nil];
         return nil;
     } else {
         // else logic...
-        *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_CAN_NOT_CALCULATE_CODE userInfo:nil];
+        if (error) *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_CAN_NOT_CALCULATE_CODE userInfo:nil];
         return nil;
     }
 }
@@ -194,16 +216,20 @@
     BTTx *emptyWalletTx = [emptyWallet buildTxForAddress:address andScriptPubKey:scriptPubKey WithUnspendTxs:unspendTxs
                                                    andTx:[BTTxBuilder prepareTxWithAmounts:amounts andAddresses:addresses] andChangeAddress:changeAddress dynamicFeeBase:dynamicFeeBase isNoPrivKey:isNoPrivKey coin:coin];
     if (emptyWalletTx != nil && [BTTxBuilder estimationTxSizeWithInCount:emptyWalletTx.ins.count andScriptPubKey:scriptPubKey andOuts:emptyWalletTx.outs andIsCompressed:address.isCompressed] <= TX_MAX_SIZE) {
+        if (coin == BTC && emptyWalletTx.hasDustOut) {
+            if (error) *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_DUST_OUT_CODE userInfo:nil];
+            return nil;
+        }
         return emptyWalletTx;
     } else if (emptyWalletTx != nil) {
-        *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_MAX_SIZE_CODE userInfo:nil];
+        if (error) *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_MAX_SIZE_CODE userInfo:nil];
         return nil;
     }
 
     // check min out put
     for (NSNumber *amount in amounts) {
-        if ([amount unsignedLongLongValue] < TX_MIN_OUTPUT_AMOUNT) {
-            *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_DUST_OUT_CODE userInfo:nil];
+        if ([amount unsignedLongLongValue] < minimumOutputForCoin(coin)) {
+            if (error) *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_DUST_OUT_CODE userInfo:nil];
             return nil;
         }
     }
@@ -213,7 +239,7 @@
     for (NSObject <BTTxBuilderProtocol> *builder in txBuilders) {
         BTTx *tx = [builder buildTxForAddress:address andScriptPubKey:scriptPubKey WithUnspendTxs:unspendTxs
                                         andTx:[BTTxBuilder prepareTxWithAmounts:amounts andAddresses:addresses] andChangeAddress:changeAddress dynamicFeeBase:dynamicFeeBase isNoPrivKey:isNoPrivKey coin:coin];
-        if (tx != nil && [BTTxBuilder estimationTxSizeWithInCount:tx.ins.count andScriptPubKey:scriptPubKey andOuts:tx.outs andIsCompressed:address.isCompressed] <= TX_MAX_SIZE) {
+        if (tx != nil && tx.estimationTxSize > 0 && tx.estimationTxSize <= TX_MAX_SIZE) {
             [txs addObject:tx];
         } else if (tx != nil) {
             mayTxMaxSize = YES;
@@ -225,11 +251,11 @@
         // choose the best tx
         return txs[0];
     } else if (mayTxMaxSize) {
-        *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_MAX_SIZE_CODE userInfo:nil];
+        if (error) *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_MAX_SIZE_CODE userInfo:nil];
         return nil;
     } else {
         // else logic...
-        *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_CAN_NOT_CALCULATE_CODE userInfo:nil];
+        if (error) *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_CAN_NOT_CALCULATE_CODE userInfo:nil];
         return nil;
     }
 }
@@ -466,15 +492,21 @@ NSComparator const unspentOutComparator = ^NSComparisonResult(id obj1, id obj2) 
     return NSOrderedSame;
 };
 
+static const int changeOutputSize = 34;
+
+// Only keep a no-change alternative when adding the output itself makes the fee unaffordable.
+static BOOL canOnlyFundWithoutChange(int size, uint64_t feeBase, uint64_t availableFee, BOOL isNoPrivKey) {
+    if (availableFee >= round(size * feeBase / 1000.0)) return NO;
+    uint64_t fee = round((size - changeOutputSize) * feeBase / 1000.0);
+    return availableFee >= [BTMinerFeeUtil getFinalMinerFee:fee isNoPrivKey:isNoPrivKey];
+}
+
 @implementation BTTxBuilderDefault {
 
 }
 - (BTTx *)buildTxWithOutputs:(NSArray *)unspendouts toAddresses:(NSArray *)addresses amounts:(NSArray *)amounts changeAddress:(NSString *)changeAddress dynamicFeeBase:(uint64_t)dynamicFeeBase isNoPrivKey:(BOOL)isNoPrivKey andTx:(BTTx *)tx coin:(Coin)coin {
     BOOL ensureMinRequiredFee = [[BTSettings instance] ensureMinRequiredFee];
-    uint64_t feeBase = [[BTSettings instance] feeBase];
-    if (coin == BTC && dynamicFeeBase > 0) {
-        feeBase = dynamicFeeBase;
-    }
+    uint64_t feeBase = dynamicFeeBase ?: [BTSettings instance].feeBase;
     
     NSMutableArray *outs = [NSMutableArray arrayWithArray:unspendouts];
     [outs sortUsingComparator:unspentOutComparator];
@@ -502,11 +534,10 @@ NSComparator const unspentOutComparator = ^NSComparisonResult(id obj1, id obj2) 
 
         if (lastCalculatedSize > 0) {
             // If the size is exactly 1000 bytes then we'll over-pay, but this should be rare.
-            [tx setEstimationTxSize:lastCalculatedSize];
             fees += round(lastCalculatedSize * feeBase / 1000.0);
         }
         
-        fees = [BTMinerFeeUtil getFinalMinerFee:fees isNoPrivKey:isNoPrivKey];
+        fees = finalMinerFeeForCoin(fees, isNoPrivKey, coin);
 
         valueNeeded = value + fees;
 
@@ -550,13 +581,13 @@ NSComparator const unspentOutComparator = ^NSComparisonResult(id obj1, id obj2) 
             changeOutput.outValue = change;
             changeOutput.outAddress = changeAddress;
             // If the change output would result in this transaction being rejected as dust, just drop the change and make it a fee
-            if (ensureMinRequiredFee && TX_MIN_OUTPUT_AMOUNT >= change) {
+            if (ensureMinRequiredFee && minimumOutputForCoin(coin) >= change) {
                 // This solution definitely fits in category 3
                 isCategory3 = true;
-                additionalValueForNextCategory = feeBase + TX_MIN_OUTPUT_AMOUNT + 1;
+                additionalValueForNextCategory = feeBase + minimumOutputForCoin(coin) + 1;
             } else {
                 // todo: calculate size
-                size += 34;
+                size += changeOutputSize;
 //                size += changeOutput.bitcoinSerialize().length + VarInt.sizeOf(req.tx.getOutputs().size()) - VarInt.sizeOf(req.tx.getOutputs().size() - 1);
                 // This solution is either category 1 or 2
                 if (!eitherCategory2Or3) // must be category 1
@@ -572,6 +603,11 @@ NSComparator const unspentOutComparator = ^NSComparisonResult(id obj1, id obj2) 
 
         size += [BTTxBuilder estimationTxSizeWithSelectUnspentOuts:selectedOuts andOutCount:tx.outs.count];
         if (size > lastCalculatedSize && feeBase > 0) {
+            if (coin == BTC && !selection3 && change > 0 && !isCategory3 &&
+                    canOnlyFundWithoutChange(size, feeBase, fees + change, isNoPrivKey)) {
+                // Compare this no-change fee with the cost of adding more inputs.
+                selection3 = selectedOuts;
+            }
             lastCalculatedSize = size;
             // We need more fees anyway, just try again with the same additional value
             additionalValueForNextCategory = additionalValueSelected;
@@ -654,13 +690,17 @@ NSComparator const unspentOutComparator = ^NSComparisonResult(id obj1, id obj2) 
     }
 
     if (bestChangeOutput != nil) {
+        if (!bestChangeOutput.outAddress.length) return nil;
         [tx addOutputAddress:bestChangeOutput.outAddress amount:bestChangeOutput.outValue];
+        BTOut *change = tx.outs.lastObject;
+        if (!change.outScript.length) return nil;
     }
 
     for (BTOut *outItem in bestCoinSelection) {
         [tx addInputHash:outItem.txHash index:outItem.outSn script:outItem.outScript];
     }
 
+    tx.estimationTxSize = (uint)[BTTxBuilder estimationTxSizeWithSelectUnspentOuts:bestCoinSelection andOutCount:tx.outs.count];
     tx.source = 1;
     return tx;
 }
@@ -698,11 +738,10 @@ NSComparator const unspentOutComparator = ^NSComparisonResult(id obj1, id obj2) 
 
         if (lastCalculatedSize > 0) {
             // If the size is exactly 1000 bytes then we'll over-pay, but this should be rare.
-            [tx setEstimationTxSize:lastCalculatedSize];
             fees += round(lastCalculatedSize * feeBase / 1000.0);
         }
 
-        fees = [BTMinerFeeUtil getFinalMinerFee:fees isNoPrivKey:isNoPrivKey];
+        fees = finalMinerFeeForCoin(fees, isNoPrivKey, coin);
 
         valueNeeded = value + fees;
 
@@ -750,13 +789,13 @@ NSComparator const unspentOutComparator = ^NSComparisonResult(id obj1, id obj2) 
                 changeOutput.outAddress = address.address;
             }
             // If the change output would result in this transaction being rejected as dust, just drop the change and make it a fee
-            if (ensureMinRequiredFee && TX_MIN_OUTPUT_AMOUNT >= change) {
+            if (ensureMinRequiredFee && minimumOutputForCoin(coin) >= change) {
                 // This solution definitely fits in category 3
                 isCategory3 = true;
-                additionalValueForNextCategory = feeBase + TX_MIN_OUTPUT_AMOUNT + 1;
+                additionalValueForNextCategory = feeBase + minimumOutputForCoin(coin) + 1;
             } else {
                 // todo: calculate size
-                size += 34;
+                size += changeOutputSize;
 //                size += changeOutput.bitcoinSerialize().length + VarInt.sizeOf(req.tx.getOutputs().size()) - VarInt.sizeOf(req.tx.getOutputs().size() - 1);
                 // This solution is either category 1 or 2
                 if (!eitherCategory2Or3) // must be category 1
@@ -772,6 +811,11 @@ NSComparator const unspentOutComparator = ^NSComparisonResult(id obj1, id obj2) 
 
         size += [BTTxBuilder estimationTxSizeWithInCount:selectedOuts.count andScriptPubKey:scriptPubKey andOuts:tx.outs andIsCompressed:address.isCompressed];
         if (size > lastCalculatedSize && feeBase > 0) {
+            if (coin == BTC && !selection3 && change > 0 && !isCategory3 &&
+                    canOnlyFundWithoutChange(size, feeBase, fees + change, isNoPrivKey)) {
+                // Compare this no-change fee with the cost of adding more inputs.
+                selection3 = selectedOuts;
+            }
             lastCalculatedSize = size;
             // We need more fees anyway, just try again with the same additional value
             additionalValueForNextCategory = additionalValueSelected;
@@ -855,13 +899,18 @@ NSComparator const unspentOutComparator = ^NSComparisonResult(id obj1, id obj2) 
     }
 
     if (bestChangeOutput != nil) {
+        if (!bestChangeOutput.outAddress.length) return nil;
         [tx addOutputAddress:bestChangeOutput.outAddress amount:bestChangeOutput.outValue];
+        BTOut *change = tx.outs.lastObject;
+        if (!change.outScript.length) return nil;
     }
 
     for (BTOut *outItem in bestCoinSelection) {
         [tx addInputHash:outItem.txHash index:outItem.outSn script:scriptPubKey];
     }
 
+    tx.estimationTxSize = (uint)[BTTxBuilder estimationTxSizeWithInCount:tx.ins.count andScriptPubKey:scriptPubKey
+                                                                andOuts:tx.outs andIsCompressed:address.isCompressed];
     tx.source = 1;
     return tx;
 }
@@ -883,10 +932,7 @@ NSComparator const unspentOutComparator = ^NSComparisonResult(id obj1, id obj2) 
 
 }
 - (BTTx *)buildTxWithOutputs:(NSArray *)outs toAddresses:(NSArray *)addresses amounts:(NSArray *)amounts changeAddress:(NSString *)changeAddress dynamicFeeBase:(uint64_t)dynamicFeeBase isNoPrivKey:(BOOL)isNoPrivKey andTx:(BTTx *)tx coin:(Coin)coin {
-    uint64_t feeBase = [BTTx getSplitNormalFeeForCoin:coin];
-    if (coin == BTC && dynamicFeeBase > 0) {
-        feeBase = dynamicFeeBase;
-    }
+    uint64_t feeBase = dynamicFeeBase ?: [BTTx getSplitNormalFeeForCoin:coin];
     
     uint64_t value = 0;
     for (BTOut *out in tx.outs) {
@@ -912,9 +958,8 @@ NSComparator const unspentOutComparator = ^NSComparisonResult(id obj1, id obj2) 
     size_t size = [BTTxBuilder estimationTxSizeWithSelectUnspentOuts:outs andOutCount:tx.outs.count];
     fees = round(size * feeBase / 1000.0);
 
-    // note : like bitcoinj, empty wallet will not check min output
-    if (fees > 0) {
-        fees = [BTMinerFeeUtil getFinalMinerFee:fees isNoPrivKey:isNoPrivKey];
+    if (coin == BTC || fees > 0) {
+        fees = finalMinerFeeForCoin(fees, isNoPrivKey, coin);
         BTTx *newTx = [BTTx new];
         for (NSUInteger i = 0; i < tx.outs.count; i++) {
             BTOut *out = tx.outs[i];
@@ -972,9 +1017,8 @@ NSComparator const unspentOutComparator = ^NSComparisonResult(id obj1, id obj2) 
     size_t size = [BTTxBuilder estimationTxSizeWithInCount:outs.count andScriptPubKey:scriptPubKey andOuts:tx.outs andIsCompressed:address.isCompressed];
     fees = round(size * feeBase / 1000.0);
 
-    // note : like bitcoinj, empty wallet will not check min output
-    if (fees > 0) {
-        fees = [BTMinerFeeUtil getFinalMinerFee:fees isNoPrivKey:isNoPrivKey];
+    if (coin == BTC || fees > 0) {
+        fees = finalMinerFeeForCoin(fees, isNoPrivKey, coin);
         BTTx *newTx = [BTTx new];
         for (NSUInteger i = 0; i < tx.outs.count; i++) {
             BTOut *out = tx.outs[i];
@@ -1029,7 +1073,7 @@ NSComparator const unspentOutComparator = ^NSComparisonResult(id obj1, id obj2) 
     
     // note : like bitcoinj, empty wallet will not check min output
     if (fees > 0) {
-        fees = [BTMinerFeeUtil getFinalMinerFee:fees isNoPrivKey:address.hasPrivKey];
+        fees = finalMinerFeeForCoin(fees, address.hasPrivKey, BCC);
         BTTx *newTx = [BTTx new];
         for (NSUInteger i = 0; i < tx.outs.count; i++) {
             BTOut *out = tx.outs[i];

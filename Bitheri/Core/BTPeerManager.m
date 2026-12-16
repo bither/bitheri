@@ -73,6 +73,9 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 @property(nonatomic, strong) NSMutableDictionary *publishedTx, *publishedCallback;
 @property(nonatomic, strong) NSOperationQueue *q;
 @property(atomic, weak) BTBlock *restoringTip;
+@property(nonatomic) uint32_t suggestedHeight, reportingPeer;
+@property(nonatomic) NSTimeInterval lastHeightCheck;
+@property(atomic, strong, readwrite) BTBlock *pendingHeightCheck;
 @property(atomic) BOOL disconnectingPeers;
 @property(atomic, strong) BTPeer *refreshingStandby;
 //@property (nonatomic, strong) id activeObserver;
@@ -351,7 +354,12 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 }
 
 - (void)verifyRestoredTip:(BTBlock *)tip completion:(void (^)(BOOL))completion {
-    if (!tip.isMain || tip.blockPrev.length != 32 || tip.blockRoot.length != 32) {
+    [self verifyRestoredTip:tip checkpoint:BTBlockChain.instance.spvCheckpoint completion:completion];
+}
+
+- (void)verifyRestoredTip:(BTBlock *)tip checkpoint:(BTBlock *)checkpoint completion:(void (^)(BOOL))completion {
+    if (!tip.isMain || tip.blockPrev.length != 32 || tip.blockRoot.length != 32 ||
+        ![BTBlockChain isValidSPVBlock:checkpoint]) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
         return;
     }
@@ -371,11 +379,12 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
         [BTPeer restoreMainnetHeaders];
         NSMutableOrderedSet *peers = [NSMutableOrderedSet orderedSetWithArray:[self getPeersFromCustomPeer]];
         [peers addObjectsFromArray:[[BTPeerProvider instance] getPeersWithLimit:3]];
-        [self verifyRestoredTip:snapshot candidates:peers.array.objectEnumerator tryDNS:YES completion:finish];
+        [self verifyRestoredTip:snapshot checkpoint:checkpoint candidates:peers.array.objectEnumerator tryDNS:YES completion:finish];
     });
 }
 
-- (void)verifyRestoredTip:(BTBlock *)tip candidates:(NSEnumerator *)candidates tryDNS:(BOOL)tryDNS
+- (void)verifyRestoredTip:(BTBlock *)tip checkpoint:(BTBlock *)checkpoint
+               candidates:(NSEnumerator *)candidates tryDNS:(BOOL)tryDNS
                completion:(void (^)(BOOL))completion {
     // A reset replaces the snapshot even when the wallet is still at the same height.
     if (tip != self.restoringTip) {
@@ -384,15 +393,15 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
     }
     BTPeer *peer = candidates.nextObject;
     if (peer) {
-        [peer verifyRestoredTip:tip completion:^(BOOL verified) {
+        [peer verifyRestoredTip:tip checkpoint:checkpoint completion:^(BOOL verified) {
             if (verified) completion(YES);
-            else [self verifyRestoredTip:tip candidates:candidates tryDNS:tryDNS completion:completion];
+            else [self verifyRestoredTip:tip checkpoint:checkpoint candidates:candidates tryDNS:tryDNS completion:completion];
         }];
     } else if (tryDNS) {
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
             NSArray *peers = [self getPeersFromDns];
             NSArray *fallback = [peers subarrayWithRange:NSMakeRange(0, MIN(peers.count, 3))];
-            [self verifyRestoredTip:tip candidates:fallback.objectEnumerator tryDNS:NO completion:completion];
+            [self verifyRestoredTip:tip checkpoint:checkpoint candidates:fallback.objectEnumerator tryDNS:NO completion:completion];
         });
     } else {
         completion(NO);
@@ -480,6 +489,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
         // An immediate restart must not reuse the previous session's peers for sending.
         self.disconnectingPeers = YES;
         self.running = NO;
+        self.pendingHeightCheck = nil;
         self.connectFailure = MAX_CONNECT_FAILURE_COUNT;
         // clear bloom filter
         _bloomFilter = nil;
@@ -489,6 +499,8 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
         [self sendSyncProgressNotification];
         [self.q addOperationWithBlock:^{
             self.syncTimeoutGeneration++;
+            self.suggestedHeight = 0;
+            self.lastHeightCheck = 0;
             NSSet *set = self.connectedPeers;
             for (BTPeer *peer in set) {
                 [peer disconnectPeer];
@@ -695,19 +707,21 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 #if !BITCOIN_TESTNET
     if (peer.checkingMainnetHeaders || peer.status != BTPeerStatusConnected || peer.conflictsWithStrongerChain) return NO;
     BTBlock *tip = self.blockChain.lastBlock;
+    uint32_t checkpointHeight = BTBlockChain.instance.spvCheckpoint.blockNo;
+    if (!checkpointHeight) return NO;
     NSData *historicalTip = [peer historicalHashAtHeight:tip.blockNo];
-    if ((tip.blockNo < BTC_HEADER_CHECKPOINT_HEIGHT && (!historicalTip || [tip.blockHash isEqual:historicalTip])) ||
+    if ((tip.blockNo < checkpointHeight && (!historicalTip || [tip.blockHash isEqual:historicalTip])) ||
         [peer matchesVerifiedHash:tip.blockHash atHeight:tip.blockNo] ||
         (tip.blockNo > peer.versionLastBlock && [peer agreesWithCachedTip:tip])) return YES;
     NSData *verifiedTip = peer.verifiedTipHash;
     NSMutableArray *suffix = [NSMutableArray array];
     BTBlock *ancestor = tip;
     while (ancestor && ![peer matchesVerifiedHash:ancestor.blockHash atHeight:ancestor.blockNo]) {
-        if (ancestor.blockNo < BTC_HEADER_CHECKPOINT_HEIGHT) {
+        if (ancestor.blockNo < checkpointHeight) {
             NSData *canonical = [peer historicalHashAtHeight:ancestor.blockNo];
             if ([ancestor.blockHash isEqual:canonical]) break;
             if (!canonical) {
-                // The pinned checkpoint also settles a fork that starts just before it.
+                // The SPV checkpoint also settles a fork that starts just before it.
                 BTBlock *start = ancestor;
                 for (NSUInteger depth = suffix.count + 1; depth < BLOCK_DIFFICULTY_INTERVAL; depth++) {
                     BTBlock *older = [self.blockChain getBlock:start.blockPrev];
@@ -723,7 +737,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
         ancestor = [self.blockChain getBlock:ancestor.blockPrev];
     }
     if (!ancestor || !ancestor.isMain) return NO;
-    if (ancestor.blockNo < BTC_HEADER_CHECKPOINT_HEIGHT) {
+    if (ancestor.blockNo < checkpointHeight) {
         // The checkpoint commits to the exact historical branch, independent of a stale tip's height.
         if (peer.checkingMainnetHeaders || peer.status != BTPeerStatusConnected) return NO;
         return [self.blockChain rollbackForkFrom:tip to:ancestor];
@@ -812,6 +826,8 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
         DDLogDebug(@"%@:%d connected with lastblock %d", peer.host, peer.peerPort, peer.versionLastBlock);
         self.connectFailure = 0;
         if (!self->_connected) {
+            self.pendingHeightCheck = nil;
+            self.suggestedHeight = 0;
             self->_connected = YES;
             [self sendConnectedChangeNotification];
         }
@@ -896,6 +912,57 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
     }];
 }
 
+- (BOOL)canCheckInitialHeight:(BTBlock *)candidate {
+    BTBlock *seed = self.blockChain.spvCheckpoint;
+    // A reorg can replace the only block after the first sync has already finished.
+    if (!self.running || self.disconnectingPeers || self.lastBlockHeight != seed.blockNo ||
+        ![seed.blockHash isEqual:candidate.blockHash]) return NO;
+    if (self.doneSyncFromSPV) {
+        if (candidate.blockNo != seed.blockNo) return NO;
+        // A caught-up wallet can lose its last peer without ever assigning a download peer.
+        for (BTPeer *peer in self.connectedPeers) {
+            if (peer.status == BTPeerStatusConnected) return NO;
+        }
+    } else if (self.connected) return NO;
+    return self.blockChain.getBlockCount == 1;
+}
+
+- (void)checkInitialHeightFromPeer:(BTPeer *)peer {
+    BTBlock *candidate = peer.suggestedCheckpoint;
+    if (self.restoringTip || ![self canCheckInitialHeight:candidate]) return;
+    if (self.suggestedHeight != candidate.blockNo) {
+        self.suggestedHeight = candidate.blockNo;
+        self.reportingPeer = peer.peerAddress;
+        return;
+    }
+    NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
+    if (self.reportingPeer == peer.peerAddress || now - self.lastHeightCheck < 60) return;
+    self.lastHeightCheck = now;
+    self.pendingHeightCheck = candidate;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.pendingHeightCheck == candidate)
+            [NSNotificationCenter.defaultCenter postNotificationName:BTPeerManagerCheckSPVHeightNotification
+                                                               object:self userInfo:@{@"checkpoint": candidate}];
+    });
+}
+
+- (void)confirmInitialBlock:(BTBlock *)block forHeightCheck:(BTBlock *)candidate {
+    [self.q addOperationWithBlock:^{
+        if (self.pendingHeightCheck != candidate || block.blockNo != candidate.blockNo ||
+            ![self canCheckInitialHeight:candidate]) return;
+        // For a completed wallet only a sibling at the same target can replace the seed.
+        if (self.doneSyncFromSPV && (block.blockBits != candidate.blockBits ||
+            ![block.blockPrev isEqual:candidate.blockPrev])) return;
+        if ([self.blockChain correctInitialBlock:block]) {
+            self.pendingHeightCheck = nil;
+            self.suggestedHeight = 0;
+            // Re-probe from the corrected height without restarting a stopped wallet.
+            for (BTPeer *peer in self.connectedPeers) [peer disconnectPeer];
+            [self reconnect];
+        }
+    }];
+}
+
 - (void)peer:(BTPeer *)peer disconnectedWithError:(NSError *)error {
     [self.q addOperationWithBlock:^{
         if (error == nil) {
@@ -921,6 +988,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 
         BOOL wasDownloading = [self.downloadPeer isEqual:peer];
 #if !BITCOIN_TESTNET
+        if (peer.suggestedCheckpoint) [self checkInitialHeightFromPeer:peer];
         // A failed standby has no download role yet. Carry its refresh over to the next peer.
         BOOL retryRefresh = self.refreshingStandby == peer;
         if (self.running && (wasDownloading || retryRefresh)) {
@@ -1026,7 +1094,9 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
     if (!best) return NO;
     BTBlock *parent = self.blockChain.lastBlock;
     uint32_t height = parent.blockNo;
-    if (height >= BTC_HEADER_CHECKPOINT_HEIGHT && ![best matchesVerifiedHash:parent.blockHash atHeight:height] &&
+    uint32_t checkpointHeight = BTBlockChain.instance.spvCheckpoint.blockNo;
+    if (!checkpointHeight) return NO;
+    if (height >= checkpointHeight && ![best matchesVerifiedHash:parent.blockHash atHeight:height] &&
         ![self hasLocalTipForPeer:best]) return NO;
     BTBlock *localTip = parent;
     NSData *parentHash = parent.blockHash;
@@ -1046,24 +1116,24 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
             }
             parentHash = block.blockPrev;
         }
-        if (height + 1 < BTC_HEADER_CHECKPOINT_HEIGHT) {
+        if (height + 1 < checkpointHeight) {
             NSData *expected = [peer historicalHashAtHeight:height + 1] ?: [best historicalHashAtHeight:height + 1];
             if (!expected) {
                 if (peer == self.downloadPeer) {
                     BTBlock *start = [self.blockChain getBlock:parentHash];
                     if (!start.isMain) start = [self.blockChain getBlock:block.blockHash];
                     if (!start.isMain) start = localTip; // the batch may cross the end of the proved window
-                    if (start.isMain && start.blockNo < BTC_HEADER_CHECKPOINT_HEIGHT)
+                    if (start.isMain && start.blockNo < checkpointHeight)
                         [peer refreshMainnetHeadersAfterHeight:localTip.blockNo fromHistoricalAncestor:start];
                 }
                 return NO;
             }
-            if (![expected isEqual:block.blockHash]) {
+            if (![block matchesHistoricalHash:expected atHeight:height + 1]) {
                 [peer disconnectPeer];
                 return NO;
             }
         }
-        if (height < BTC_HEADER_CHECKPOINT_HEIGHT && height < localTip.blockNo &&
+        if (height < checkpointHeight && height < localTip.blockNo &&
             ![self.blockChain getBlock:block.blockHash].isMain) {
             // A normal download may first encounter the replacement in either headers or filtered blocks.
             BTBlock *common = [self.blockChain getBlock:parentHash];
@@ -1071,12 +1141,12 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
                 [peer refreshMainnetHeadersAfterHeight:localTip.blockNo fromHistoricalAncestor:common];
             return NO;
         }
-        if ((height >= BTC_HEADER_CHECKPOINT_HEIGHT && ![peer matchesVerifiedHash:parentHash atHeight:height]) ||
-            (height + 1 >= BTC_HEADER_CHECKPOINT_HEIGHT && ![peer matchesVerifiedHash:block.blockHash atHeight:height + 1])) {
+        if ((height >= checkpointHeight && ![peer matchesVerifiedHash:parentHash atHeight:height]) ||
+            (height + 1 >= checkpointHeight && ![peer matchesVerifiedHash:block.blockHash atHeight:height + 1])) {
             [peer refreshMainnetHeadersAfterHeight:self.lastBlockHeight];
             return NO;
         }
-        if (best != peer && height + 1 >= BTC_HEADER_CHECKPOINT_HEIGHT &&
+        if (best != peer && height + 1 >= checkpointHeight &&
             ![best matchesVerifiedHash:block.blockHash atHeight:height + 1]) return NO;
         parentHash = block.blockHash;
         height++;

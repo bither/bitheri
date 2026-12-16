@@ -59,6 +59,7 @@
 
 // Read-only recovery for an existing wallet. Completion is delivered on the main queue.
 - (void)verifyRestoredTip:(BTBlock *)tip completion:(void (^)(BOOL verified))completion;
+- (void)verifyRestoredTip:(BTBlock *)tip checkpoint:(BTBlock *)checkpoint completion:(void (^)(BOOL verified))completion;
 
 - (void)initAddress;
 
@@ -68,6 +69,8 @@
 
 - (void)clearPeers;
 - (void)clearPeerAndRestart;
+@property(atomic, strong, readonly) BTBlock *pendingHeightCheck;
+- (void)confirmInitialBlock:(BTBlock *)block forHeightCheck:(BTBlock *)candidate;
 
 - (void)publishTransaction:(BTTx *)transaction completion:(void (^)(NSError *error))completion;
 

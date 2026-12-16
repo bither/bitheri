@@ -76,18 +76,48 @@ typedef struct {
     uint32_t bits, time, height;
 } BTVerifiedHeader;
 
-static NSData *cachedMainnetHeaders;
+@interface BTHeaderCache : NSObject
+@property(nonatomic) uint32_t height;
+@property(nonatomic, copy) NSData *checkpointHash;
+@property(nonatomic, strong) NSData *headers;
+@end
+
+@implementation BTHeaderCache
+@end
+
+// Bind a probe before opening its socket. A delayed reply can only update its own cache.
+static BTHeaderCache *cacheForCheckpoint(BTBlock *checkpoint) {
+    static BTHeaderCache *cache;
+    @synchronized ([BTPeer class]) {
+        if (!checkpoint) return nil;
+        if (cache.height != checkpoint.blockNo || ![cache.checkpointHash isEqual:checkpoint.blockHash]) {
+            cache = [BTHeaderCache new];
+            cache.height = checkpoint.blockNo;
+            cache.checkpointHash = checkpoint.blockHash;
+        }
+        return cache;
+    }
+}
+
 static NSString *const resumeKey = @"bitheri.mainnet.verifiedHeaders.v1";
 
 static uint32_t firstHeight(NSData *records) {
     BTVerifiedHeader first;
-    if (records.length < sizeof(first)) return BTC_HEADER_CHECKPOINT_HEIGHT;
+    if (records.length < sizeof(first)) return 0;
     [records getBytes:&first length:sizeof(first)];
     return first.height;
 }
 
-static uint32_t resumeStart(uint32_t height) {
-    return MAX(BTC_HEADER_CHECKPOINT_HEIGHT, height - height % BLOCK_DIFFICULTY_INTERVAL - BLOCK_DIFFICULTY_INTERVAL);
+static uint32_t resumeStart(uint32_t height, uint32_t checkpoint) {
+    return MAX(checkpoint, height - height % BLOCK_DIFFICULTY_INTERVAL - BLOCK_DIFFICULTY_INTERVAL);
+}
+
+// Work is specific to the starting height and hash.
+static NSData *resumeChecksum(NSData *record, BTBlock *checkpoint) {
+    NSMutableData *bound = record.mutableCopy;
+    [bound appendUInt32:checkpoint.blockNo];
+    [bound appendData:checkpoint.blockHash];
+    return bound.SHA256_2;
 }
 
 static BOOL getVerifiedHeader(NSData *records, uint32_t height, BTVerifiedHeader *header) {
@@ -109,7 +139,8 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 }
 
 @interface BTPeer () {
-    BTBlock *_verifiedTip, *_restoredTip;
+    BTBlock *_verifiedTip, *_restoredTip, *_probeCheckpoint;
+    BTHeaderCache *_headerCache;
     void (^_restoreCompletion)(BOOL);
     BOOL _restoredTipVerified;
     NSMutableData *_buildingHeaders;
@@ -196,11 +227,17 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 }
 
 - (void)verifyRestoredTip:(BTBlock *)tip completion:(void (^)(BOOL))completion {
+    [self verifyRestoredTip:tip checkpoint:BTBlockChain.instance.spvCheckpoint completion:completion];
+}
+
+- (void)verifyRestoredTip:(BTBlock *)tip checkpoint:(BTBlock *)checkpoint completion:(void (^)(BOOL))completion {
     if (self.status != BTPeerStatusDisconnected || _restoreCompletion || self.delegate) {
         completion(NO);
         return;
     }
     _restoredTipVerified = NO;
+    _probeCheckpoint = checkpoint;
+    _headerCache = cacheForCheckpoint(checkpoint);
     _restoredTip = tip;
     _restoreCompletion = [completion copy];
     [self connectPeer];
@@ -229,6 +266,7 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
     }
 
     self.sentVerAck = self.gotVerAck = NO;
+    _suggestedCheckpoint = nil;
     _verifiedTip = nil;
     self.verifiedHeaders = nil;
     self.verifiedHistory = nil;
@@ -336,7 +374,15 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 #if !BITCOIN_TESTNET
     if (!self.checkingMainnetHeaders) {
         self.checkingMainnetHeaders = YES;
-        if (_restoredTip && _restoredTip.blockNo < BTC_HEADER_CHECKPOINT_HEIGHT) {
+        if (!_restoredTip) {
+            _probeCheckpoint = BTBlockChain.instance.spvCheckpoint;
+            _headerCache = cacheForCheckpoint(_probeCheckpoint);
+        }
+        if (_probeCheckpoint.blockPrev.length != 32 || _probeCheckpoint.blockHash.length != 32) {
+            [self disconnectPeer];
+            return;
+        }
+        if (_restoredTip && _restoredTip.blockNo < _probeCheckpoint.blockNo) {
             [self prepareHistoricalProbeFrom:_restoredTip];
         }
         [self beginHeaderProbe];
@@ -359,24 +405,25 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 - (NSData *)resumeRecordForBlock:(BTBlock *)block {
     NSData *records = self.verifiedHeaders;
     BTVerifiedHeader tip, anchor;
-    if (!block.isMain || block.blockNo < BTC_HEADER_CHECKPOINT_HEIGHT ||
+    if (!_probeCheckpoint || !block.isMain || block.blockNo < _probeCheckpoint.blockNo ||
         !getVerifiedHeader(records, block.blockNo, &tip) || block.blockHash.length != 32 ||
         memcmp(tip.hash, block.blockHash.bytes, 32) ||
-        !getVerifiedHeader(records, resumeStart(block.blockNo), &anchor)) return nil;
+        !getVerifiedHeader(records, resumeStart(block.blockNo, _probeCheckpoint.blockNo), &anchor)) return nil;
     NSMutableData *record = [NSMutableData data];
     [record appendUInt32:block.blockNo];
     [record appendData:block.blockHash];
     [record appendBytes:anchor.work length:32];
-    [record appendData:record.SHA256_2];
+    [record appendData:resumeChecksum(record, _probeCheckpoint)];
     return record;
 }
 
 + (NSData *)restoreHeaders:(NSData *)record provider:(BTBlockProvider *)provider {
-    if (record.length != 100 || ![[record subdataWithRange:NSMakeRange(0, 68)].SHA256_2
+    BTBlock *checkpoint = BTBlockChain.instance.spvCheckpoint;
+    if (!checkpoint || record.length != 100 || ![resumeChecksum([record subdataWithRange:NSMakeRange(0, 68)], checkpoint)
                                   isEqual:[record subdataWithRange:NSMakeRange(68, 32)]]) return nil;
     uint32_t height = [record UInt32AtOffset:0];
-    if (height < BTC_HEADER_CHECKPOINT_HEIGHT || height >= INT32_MAX) return nil;
-    uint32_t start = resumeStart(height);
+    if (height < checkpoint.blockNo || height >= INT32_MAX) return nil;
+    uint32_t start = resumeStart(height, checkpoint.blockNo);
     NSData *hash = [record subdataWithRange:NSMakeRange(4, 32)];
     NSArray *blocks = [provider getBlocksWithLimit:height - start + 1];
     if (blocks.count != height - start + 1) return nil;
@@ -391,8 +438,8 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
         if (previous) {
             if (![block verifyDifficultyFromPreviousBlock:previous andTransitionTime:periodTime]) return nil;
             work = [block chainWorkAfter:work];
-        } else if (start == BTC_HEADER_CHECKPOINT_HEIGHT &&
-                   (![block.blockHash isEqual:BTC_HEADER_CHECKPOINT_HASH] ||
+        } else if (start == checkpoint.blockNo &&
+                   (![block.blockHash isEqual:checkpoint.blockHash] ||
                     ![work isEqual:[block chainWorkAfter:nil]])) return nil;
         if (work.length != 32) return nil;
         if (block.blockNo % BLOCK_DIFFICULTY_INTERVAL == 0) periodTime = block.blockTime;
@@ -414,9 +461,10 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
     dispatch_once(&once, ^{
         NSData *record = [NSUserDefaults.standardUserDefaults dataForKey:resumeKey];
         if (!record) return;
+        BTHeaderCache *cache = cacheForCheckpoint(BTBlockChain.instance.spvCheckpoint);
         NSData *proof = [self restoreHeaders:record provider:BTBlockProvider.instance];
         @synchronized ([BTPeer class]) {
-            if (!cachedMainnetHeaders) cachedMainnetHeaders = proof;
+            if (!cache.headers) cache.headers = proof;
         }
     });
 #endif
@@ -441,7 +489,7 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
     _verifiedTip = nil;
     _buildingHeaders = nil;
     @synchronized ([BTPeer class]) {
-        _baseHeaders = self.verifiedHeaders ?: cachedMainnetHeaders;
+        _baseHeaders = self.verifiedHeaders ?: _headerCache.headers;
     }
     [self sendHeaderProbeRetry:NO];
 }
@@ -469,7 +517,7 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
         if (locators.count >= 10) step *= 2;
     }
     _locatorHeights = heights;
-    [locators addObject:BTC_HEADER_CHECKPOINT_PARENT];
+    [locators addObject:_probeCheckpoint.blockPrev];
     [self sendHeadersRequest:locators stop:nil];
 }
 
@@ -479,8 +527,8 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
     uint32_t interval = BLOCK_DIFFICULTY_INTERVAL;
     uint32_t boundary = (_historyHeight / interval + 2) * interval;
     NSData *anchor = [self historicalHashAtHeight:boundary];
-    _historyStopHeight = anchor ? boundary : BTC_HEADER_CHECKPOINT_HEIGHT;
-    _historyStopHash = anchor ?: BTC_HEADER_CHECKPOINT_HASH;
+    _historyStopHeight = anchor ? boundary : _probeCheckpoint.blockNo;
+    _historyStopHash = anchor ?: _probeCheckpoint.blockHash;
     _historyTipHash = ancestor.blockHash;
     _buildingHistory = [NSMutableDictionary dictionary];
     [self.verifiedHistory enumerateKeysAndObjectsUsingBlock:^(NSNumber *height, NSData *hash, BOOL *stop) {
@@ -505,7 +553,7 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
         if (ancestor) [self prepareHistoricalProbeFrom:ancestor];
         @synchronized (self) {
             // Historical getblocks pages will be replayed from the retained ancestor.
-            if (!ancestor && height >= BTC_HEADER_CHECKPOINT_HEIGHT && _bulkInventory.count) {
+            if (!ancestor && height >= _probeCheckpoint.blockNo && _bulkInventory.count) {
                 if (!_inventoryDuringProbe) _inventoryDuringProbe = [NSMutableSet set];
                 [_inventoryDuringProbe unionSet:_bulkInventory];
             }
@@ -526,7 +574,7 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 #endif
 }
 
-// Only a chain of header hashes ending at the pinned checkpoint authenticates a historical fork.
+// Only a chain of header hashes ending at the SPV checkpoint authenticates a historical fork.
 - (void)acceptHistoricalHeaders:(NSData *)message throughHeight:(uint32_t)stopHeight hash:(NSData *)stopHash {
     NSUInteger prefix = 0;
     uint64_t count = [message varIntAtOffset:0 length:&prefix];
@@ -556,7 +604,7 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
         return;
     }
     if (_restoreCompletion) {
-        _restoredTipVerified = YES; // The linked headers from the restored tip ended at the pinned hash.
+        _restoredTipVerified = YES; // The linked headers from the restored tip ended at the SPV checkpoint hash.
         [self disconnectPeer];
         return;
     }
@@ -567,7 +615,7 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 }
 
 - (NSData *)historicalHashAtHeight:(uint32_t)height {
-    if (height == BTC_HEADER_CHECKPOINT_HEIGHT - 1) return BTC_HEADER_CHECKPOINT_PARENT;
+    if (_probeCheckpoint && height == _probeCheckpoint.blockNo - 1) return _probeCheckpoint.blockPrev;
     return self.verifiedHistory[@(height)];
 }
 
@@ -587,6 +635,16 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
     }
     _baseHeaders = nil;
     _locatorHeights = nil;
+}
+
+// A failed first proof can also mean the API returned the wrong header at the right height.
+- (void)rejectCheckpointAtHeight:(uint32_t)height {
+    if (self.status == BTPeerStatusConnecting && !_restoreCompletion &&
+        self.localChainTip.blockNo == _probeCheckpoint.blockNo) {
+        _suggestedCheckpoint = [BTBlock blockWithMessage:_probeCheckpoint.toDataWithHash];
+        _suggestedCheckpoint.blockNo = height;
+    }
+    [self disconnectPeer];
 }
 
 - (void)acceptMainnetHeaders:(NSData *)message {
@@ -610,15 +668,15 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
         if (!_buildingHeaders) [self startProofAfter:header.blockPrev];
         NSData *previousWork = nil;
         if (!_verifiedTip) {
-            if (![header.blockHash isEqual:BTC_HEADER_CHECKPOINT_HASH]) {
-                [self disconnectPeer];
+            if (![header.blockHash isEqual:_probeCheckpoint.blockHash]) {
+                [self rejectCheckpointAtHeight:_probeCheckpoint.blockNo];
                 return;
             }
-            header.blockNo = BTC_HEADER_CHECKPOINT_HEIGHT;
+            header.blockNo = _probeCheckpoint.blockNo;
         } else {
             header.blockNo = _verifiedTip.blockNo + 1;
             if (![header verifyDifficultyFromPreviousBlock:_verifiedTip andTransitionTime:_periodStartTime]) {
-                [self disconnectPeer];
+                [self rejectCheckpointAtHeight:_probeCheckpoint.blockNo];
                 return;
             }
             BTVerifiedHeader prev;
@@ -644,6 +702,20 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
     }
     BOOL initial = self.status == BTPeerStatusConnecting;
     BOOL belowClaim = initial && _verifiedTip.blockNo < _advertisedHeight;
+    // Peer heights only trigger an API check. Never round a shortfall of one
+    // or more blocks away when a peer has run out of headers.
+    if (initial && !_restoreCompletion && _verifiedTip && _advertisedHeight &&
+        ((!count && belowClaim) || (count < 2000 && _verifiedTip.blockNo > _advertisedHeight)) &&
+        self.localChainTip.blockNo == _probeCheckpoint.blockNo) {
+        int64_t interval = BLOCK_DIFFICULTY_INTERVAL;
+        int64_t height = (int64_t)_probeCheckpoint.blockNo + _advertisedHeight - _verifiedTip.blockNo;
+        if (belowClaim && height % interval) height = _probeCheckpoint.blockNo;
+        else height = (height + interval / 2) / interval * interval;
+        if (height > 0 && height < BLOCK_UNKNOWN_HEIGHT && (belowClaim || height != _probeCheckpoint.blockNo)) {
+            [self rejectCheckpointAtHeight:(uint32_t)height];
+            return;
+        }
+    }
     if (!_verifiedTip || (!count && belowClaim)) {
         [self disconnectPeer];
         return;
@@ -656,8 +728,8 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
     self.verifiedHeaders = _buildingHeaders;
     _buildingHeaders = nil;
     @synchronized ([BTPeer class]) {
-        if (compareHeaderWork(self.verifiedHeaders, cachedMainnetHeaders) == NSOrderedDescending)
-            cachedMainnetHeaders = self.verifiedHeaders;
+        if (compareHeaderWork(self.verifiedHeaders, _headerCache.headers) == NSOrderedDescending)
+            _headerCache.headers = self.verifiedHeaders;
     }
     if ([self conflictsWithStrongerChain]) {
         [self disconnectPeer];
@@ -754,9 +826,9 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
     BTVerifiedHeader local, remote;
     @synchronized ([BTPeer class]) {
         return block.isMain && block.blockHash.length == 32 &&
-               getVerifiedHeader(cachedMainnetHeaders, block.blockNo, &local) &&
+               getVerifiedHeader(_headerCache.headers, block.blockNo, &local) &&
                memcmp(local.hash, block.blockHash.bytes, 32) == 0 &&
-               getVerifiedHeader(cachedMainnetHeaders, self.versionLastBlock, &remote) &&
+               getVerifiedHeader(_headerCache.headers, self.versionLastBlock, &remote) &&
                [self matchesVerifiedHash:[NSData dataWithBytes:remote.hash length:32] atHeight:self.versionLastBlock];
     }
 }
@@ -764,14 +836,16 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 - (BOOL)hasBestVerifiedWork {
     NSData *headers = self.verifiedHeaders;
     @synchronized ([BTPeer class]) {
-        return headers.length && compareHeaderWork(headers, cachedMainnetHeaders) == NSOrderedSame;
+        return headers.length && compareHeaderWork(headers, _headerCache.headers) == NSOrderedSame;
     }
 }
 
 - (BOOL)conflictsWithStrongerChain {
+    // A handshake that overlapped initial height correction belongs to the old checkpoint.
+    if (self.delegate && _probeCheckpoint && _probeCheckpoint != BTBlockChain.instance.spvCheckpoint) return YES;
     NSData *headers = self.verifiedHeaders, *best;
     @synchronized ([BTPeer class]) {
-        best = cachedMainnetHeaders;
+        best = _headerCache.headers;
     }
     if (!headers.length || headers == best || compareHeaderWork(headers, best) != NSOrderedAscending) return NO;
     // The hash at the last shared height commits to the entire prefix. A lagging peer can still agree.
@@ -794,7 +868,7 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
         BTVerifiedHeader best;
         @synchronized ([BTPeer class]) {
             _restoredTipVerified = [self matchesVerifiedHash:_restoredTip.blockHash atHeight:_restoredTip.blockNo] &&
-                    getVerifiedHeader(cachedMainnetHeaders, _restoredTip.blockNo, &best) &&
+                    getVerifiedHeader(_headerCache.headers, _restoredTip.blockNo, &best) &&
                     memcmp(best.hash, _restoredTip.blockHash.bytes, sizeof(best.hash)) == 0;
         }
         [self disconnectPeer];

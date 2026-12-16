@@ -21,10 +21,15 @@
 #import "BTTxProvider.h"
 #import "BTSettings.h"
 #import "BTPeer.h"
+#import "NSData+Bitcoin.h"
+#import "NSMutableData+Bitcoin.h"
+
+static NSString *const checkpointKey = @"bitheri.mainnet.spvCheckpoint.v1";
 
 @interface BTBlockChain ()
 
 @property(nonatomic, strong) BTBlock *lastOrphan;
+@property(atomic, strong, readwrite) BTBlock *spvCheckpoint;
 @property(nonatomic) BOOL cleanedOldBlocks;
 
 @end
@@ -48,6 +53,25 @@
 
     _lastBlock = [[BTBlockProvider instance] getLastBlock];
     _lastOrphan = [[BTBlockProvider instance] getLastOrphanBlock];
+
+#if !BITCOIN_TESTNET
+    // Keep the API starting header even after SQLite prunes that difficulty period.
+    NSData *record = [NSUserDefaults.standardUserDefaults dataForKey:checkpointKey];
+    if (_lastBlock && record.length == 116 && [[record subdataWithRange:NSMakeRange(0, 84)].SHA256_2
+                                               isEqual:[record subdataWithRange:NSMakeRange(84, 32)]]) {
+        BTBlock *seed = [BTBlock blockWithMessage:[record subdataWithRange:NSMakeRange(4, 80)]];
+        seed.blockNo = [record UInt32AtOffset:0];
+        if ([BTBlockChain isValidSPVBlock:seed]) {
+            BTBlock *stored = [[BTBlockProvider instance] getMainChainBlock:seed.blockHash];
+            // A restored wallet may still be catching up to the API checkpoint.
+            BOOL outsideHistory = !stored && (seed.blockNo > _lastBlock.blockNo ||
+                    _lastBlock.blockNo - seed.blockNo >= 2 * BLOCK_DIFFICULTY_INTERVAL);
+            if (outsideHistory || (stored.blockNo == seed.blockNo && [stored.toDataWithHash isEqual:seed.toDataWithHash])) {
+                _spvCheckpoint = seed;
+            }
+        }
+    }
+#endif
 
     return self;
 }
@@ -127,7 +151,15 @@
     // The first block links to persisted history. Later blocks in this batch are still in memory.
     BTBlock *ancestor = index ? batch[0] : block;
     for (NSUInteger i = index; ancestor && i < BLOCK_DIFFICULTY_INTERVAL; i++) {
-        ancestor = [self getBlock:ancestor.blockPrev];
+        NSData *parent = ancestor.blockPrev;
+        ancestor = [self getBlock:parent];
+        if (!ancestor) {
+            // A verified backup can start partway through the checkpoint's difficulty period.
+            BTBlock *checkpoint = self.spvCheckpoint;
+            if (checkpoint.blockNo + BLOCK_DIFFICULTY_INTERVAL == block.blockNo &&
+                (i + 1 < BLOCK_DIFFICULTY_INTERVAL || [parent isEqual:checkpoint.blockHash]) &&
+                [BTBlockChain isValidSPVBlock:checkpoint]) return checkpoint.blockTime;
+        }
     }
     return ancestor.blockTime;
 }
@@ -144,19 +176,65 @@
     return b;
 }
 
-- (BOOL)addSPVBlock:(BTBlock *)block {
-    if (!block || block.blockPrev.length != 32 || block.blockRoot.length != 32 ||
-        block.blockNo % BLOCK_DIFFICULTY_INTERVAL != 0) return NO;
-    BTBlock *seed = [BTBlock blockWithMessage:block.toDataWithHash];
-    if (![seed.blockHash isEqual:block.blockHash]) return NO;
++ (BOOL)isValidSPVBlock:(BTBlock *)block {
+    if (!block || !block.blockNo || block.blockNo >= BLOCK_UNKNOWN_HEIGHT ||
+        block.blockNo % BLOCK_DIFFICULTY_INTERVAL || block.blockPrev.length != 32 || block.blockRoot.length != 32 ||
+        ![block.toDataWithHash.SHA256_2 isEqual:block.blockHash]) return NO;
 #if !BITCOIN_TESTNET
-    if (block.blockNo != BTC_HEADER_CHECKPOINT_HEIGHT || ![seed.blockHash isEqual:BTC_HEADER_CHECKPOINT_HASH]) return NO;
+    return block.valid;
+#else
+    return YES;
 #endif
+}
+
+- (void)saveSPVCheckpoint:(BTBlock *)block {
+    NSMutableData *record = [NSMutableData data];
+    [record appendUInt32:block.blockNo];
+    [record appendData:block.toDataWithHash];
+    [record appendData:record.SHA256_2];
+    [NSUserDefaults.standardUserDefaults setObject:record forKey:checkpointKey];
+    self.spvCheckpoint = block;
+}
+
+- (BOOL)useSPVCheckpoint:(BTBlock *)block {
+    if (![BTBlockChain isValidSPVBlock:block]) return NO;
+    @synchronized (self) {
+        if (self.spvCheckpoint) {
+            return self.spvCheckpoint.blockNo == block.blockNo && [self.spvCheckpoint.blockHash isEqual:block.blockHash];
+        }
+        [self saveSPVCheckpoint:block];
+        return YES;
+    }
+}
+
+- (BOOL)correctInitialBlock:(BTBlock *)confirmed {
+    if (![BTBlockChain isValidSPVBlock:confirmed]) return NO;
+    @synchronized (self) {
+        BTBlock *seed = self.spvCheckpoint;
+        // Correct either the height of the original header or the header at that same height.
+        BOOL sameHeight = seed.blockNo == confirmed.blockNo;
+        BOOL sameHash = [seed.blockHash isEqual:confirmed.blockHash];
+        if (sameHeight == sameHash || _lastBlock.blockNo != seed.blockNo ||
+            ![_lastBlock.blockHash isEqual:seed.blockHash] ||
+            ![[BTBlockProvider instance] replaceInitialBlock:seed withBlock:confirmed]) return NO;
+        confirmed.isMain = YES;
+        _lastBlock = confirmed;
+        [self saveSPVCheckpoint:confirmed];
+        return YES;
+    }
+}
+
+- (BOOL)addSPVBlock:(BTBlock *)block {
+    if (![BTBlockChain isValidSPVBlock:block]) return NO;
+    BTBlock *seed = [BTBlock blockWithMessage:block.toDataWithHash];
     seed.blockNo = block.blockNo;
     seed.isMain = YES;
     @synchronized (self) {
         BTBlockProvider *provider = [BTBlockProvider instance];
         if ([provider insertInitialBlock:seed]) {
+#if !BITCOIN_TESTNET
+            [self useSPVCheckpoint:seed];
+#endif
             _lastBlock = seed;
             return YES;
         }
@@ -164,6 +242,9 @@
         BTBlock *stored = [provider getMainChainBlock:seed.blockHash];
         if (!stored || stored.blockNo != seed.blockNo || ![stored.toDataWithHash isEqual:seed.toDataWithHash]) return NO;
         if (!self.lastBlock) _lastBlock = [provider getLastBlock];
+#if !BITCOIN_TESTNET
+        if (self.lastBlock && !self.spvCheckpoint) [self useSPVCheckpoint:seed];
+#endif
         return self.lastBlock != nil;
     }
 }

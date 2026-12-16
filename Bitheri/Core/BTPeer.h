@@ -109,6 +109,7 @@ typedef enum {
 - (instancetype)initWithAddress:(uint32_t)address port:(uint16_t)port timestamp:(NSTimeInterval)timestamp services:(uint64_t)services;
 
 @property(atomic, readonly) BOOL checkingMainnetHeaders;
+@property(nonatomic, readonly) BTBlock *suggestedCheckpoint;
 - (void)refreshMainnetHeadersAfterHeight:(uint32_t)height;
 - (void)refreshMainnetHeadersAfterHeight:(uint32_t)height fromHistoricalAncestor:(BTBlock *)ancestor;
 - (NSData *)historicalHashAtHeight:(uint32_t)height;
@@ -129,6 +130,7 @@ typedef enum {
 
 // On a fresh peer, prove the stored tip using headers and close without joining wallet sync.
 - (void)verifyRestoredTip:(BTBlock *)tip completion:(void (^)(BOOL verified))completion;
+- (void)verifyRestoredTip:(BTBlock *)tip checkpoint:(BTBlock *)checkpoint completion:(void (^)(BOOL verified))completion;
 
 - (void)connectPeer;
 

@@ -129,11 +129,6 @@
 #endif
 
 // block
-// BTC mainnet difficulty period beginning 2026-11-27 (block hashes in wire order).
-#define BTC_HEADER_CHECKPOINT_HEIGHT 977760
-#define BTC_HEADER_CHECKPOINT_HASH @"0000000000000000000141189eb49e8b217f8e8dc9871358c4661d9f13f345cc".hexToData.reverse
-#define BTC_HEADER_CHECKPOINT_PARENT @"000000000000000000014c898e899640328b6cfc5df246cda690e84cedb3ddbf".hexToData.reverse
-
 #define BLOCK_DIFFICULTY_INTERVAL 2016      // number of blocks between difficulty target adjustments
 #define BLOCK_UNKNOWN_HEIGHT       INT32_MAX
 
@@ -155,6 +150,7 @@
 #define BTPeerManagerSyncStartedNotification  @"BTPeerManagerSyncStartedNotification"
 #define BTPeerManagerSyncFinishedNotification @"BTPeerManagerSyncFinishedNotification"
 #define BTPeerManagerSyncFromSPVFinishedNotification @"BTPeerManagerSyncFromSPVFinishedNotification"
+#define BTPeerManagerCheckSPVHeightNotification @"BTPeerManagerCheckSPVHeightNotification"
 #define BTPeerManagerSyncFailedNotification   @"BTPeerManagerSyncFailedNotification"
 #define BTPeerManagerPeerStateNotification @"BTPeerManagerPeerStateNotification"
 #define BTPeerManagerConnectedChangedNotification @"BTPeerManagerConnectedChangedNotification"

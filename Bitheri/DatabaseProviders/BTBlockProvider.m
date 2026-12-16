@@ -101,6 +101,20 @@
     return blockItem;
 }
 
+// Older wallets retain the current difficulty boundary and usually the preceding one.
+- (BTBlock *)getSPVBlockForHeight:(uint32_t)height {
+    uint32_t start = height - height % BLOCK_DIFFICULTY_INTERVAL;
+    if (start < BLOCK_DIFFICULTY_INTERVAL) return nil;
+    __block BTBlock *block = nil;
+    [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
+        FMResultSet *rs = [db executeQuery:@"select * from blocks where is_main=1 and block_no in (?,?) and block_no>0 "
+                           "order by block_no asc limit 1", @(start - BLOCK_DIFFICULTY_INTERVAL), @(start)];
+        if ([rs next]) block = [self format:rs];
+        [rs close];
+    }];
+    return block;
+}
+
 - (BTBlock *)getLastOrphanBlock {
     __block BTBlock *blockItem = nil;
     [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
@@ -233,6 +247,22 @@
     __block BOOL saved = NO;
     [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
         saved = [self addBlock:block db:db onlyIfEmpty:YES];
+    }];
+    return saved;
+}
+
+- (BOOL)replaceInitialBlock:(BTBlock *)seed withBlock:(BTBlock *)block {
+    __block BOOL saved = NO;
+    [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
+        saved = [db executeUpdate:@"update blocks set block_no=?,block_hash=?,block_root=?,block_ver=?,"
+                "block_bits=?,block_nonce=?,block_time=?,block_prev=? where is_main=1 and block_no=? "
+                "and block_hash=? and (select count(*) from blocks)=1 "
+                "and not exists (select 1 from txs where block_no=?)",
+                @(block.blockNo), [NSString base58WithData:block.blockHash], [NSString base58WithData:block.blockRoot],
+                @(block.blockVer), @(block.blockBits), @(block.blockNonce), @(block.blockTime),
+                [NSString base58WithData:block.blockPrev], @(seed.blockNo), [NSString base58WithData:seed.blockHash],
+                @(seed.blockNo)]
+                && db.changes == 1;
     }];
     return saved;
 }

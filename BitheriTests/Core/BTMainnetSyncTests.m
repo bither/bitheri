@@ -25,6 +25,7 @@
 @end
 
 @interface BTPeerManager (MainnetTests)
+- (void)checkInitialHeightFromPeer:(BTPeer *)peer;
 - (void)scheduleSyncTimeoutAfter:(NSTimeInterval)delay;
 - (void)syncStopped:(BOOL)notify;
 - (BOOL)hasLocalTipForPeer:(BTPeer *)peer;
@@ -59,6 +60,7 @@
     self.requests++;
 }
 - (void)disconnectPeer {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self]; // Match BTPeer's timeout cleanup on the shared test run loop.
     self.closed = YES;
     [self setValue:@(BTPeerStatusDisconnected) forKey:@"status"];
 }
@@ -129,6 +131,7 @@
 @end
 
 @implementation HeaderBatchChain
+- (int)getBlockCount { return (int)self.stored.count; }
 - (BTBlock *)getBlock:(NSData *)hash { return self.stored[hash]; }
 - (BOOL)rollbackForkFrom:(BTBlock *)tip to:(BTBlock *)ancestor {
     if (tip != self.lastBlock || ![tip.blockPrev isEqual:ancestor.blockHash]) return NO;
@@ -164,11 +167,24 @@
 @end
 
 @interface BTMainnetSyncTests : XCTestCase
+@property(nonatomic, strong) BTBlock *originalCheckpoint;
 @end
 
 @implementation BTMainnetSyncTests
 
+- (void)setUp {
+    [super setUp];
+    self.originalCheckpoint = BTBlockChain.instance.spvCheckpoint;
+    [BTBlockChain.instance setValue:[self blockAtIndex:0] forKey:@"spvCheckpoint"];
+}
+
+- (void)tearDown {
+    [BTBlockChain.instance setValue:self.originalCheckpoint forKey:@"spvCheckpoint"];
+    [super tearDown];
+}
+
 // Consecutive BTC mainnet headers at 977760–977762.
+static const uint32_t fixtureHeight = 977760;
 - (NSArray<NSData *> *)headers {
     return @[@"0040bf31bfddb3ed4ce890a6cd46f25dfc6c8b324096898e894c01000000000000000000a65c6dc9d964e093e833374e7905849eef42f34000bc039f960f9e2d8c4d5edc6012096ba3f00117c42a2697".hexToData,
              @"00e0612bcc45f3139f1d66c4581387c98d8e7f218b9eb49e1841010000000000000000001e43326b22ada439afa59d595f75c5e76a1043fb4c3a9f581b23e740f4fca35f4a16096ba3f00117dc1d2d22".hexToData,
@@ -203,7 +219,7 @@
 
 - (BTBlock *)blockAtIndex:(NSUInteger)index {
     BTBlock *block = [BTBlock blockWithMessage:self.headers[index]];
-    block.blockNo = BTC_HEADER_CHECKPOINT_HEIGHT + (uint32_t)index;
+    block.blockNo = fixtureHeight + (uint32_t)index;
     block.isMain = YES;
     return block;
 }
@@ -215,17 +231,25 @@
             blockPrev:ancestor.blockHash isMain:YES];
 }
 
+- (void)testPeerCannotStartAProofWithoutAnSPVCheckpoint {
+    [BTBlockChain.instance setValue:nil forKey:@"spvCheckpoint"];
+    HeaderTestPeer *peer = [self startPeerAtHeight:fixtureHeight + 1];
+    XCTAssertTrue(peer.closed);
+    XCTAssertEqual(peer.requests, 0u);
+    XCTAssertNil(peer.verifiedTipHash);
+}
+
 - (void)testRestoredTipBeforeCheckpointNeedsTheWholeProof {
     NSData *header = @"006004202977e20194afe0154b3fe0dcacc1a83b384922fde93901000000000000000000792e3f33b3eb2148b0d81dbfe3e0f4470caa9486a383e7392f801976582b30efd410096b7316021739bb7daf".hexToData;
     NSData *parent = @"00a0222b68b380b8c9473836856bf560d6d333ef6d6c7246bc4301000000000000000000c6fb5e4d9aa5508e827ec48469e34d6399f9e595cc08656e25613bb3f8f604d72f12096b73160217ef39e48c".hexToData;
     BTBlock *tip = [BTBlock blockWithMessage:header];
-    tip.blockNo = BTC_HEADER_CHECKPOINT_HEIGHT - 2;
+    tip.blockNo = fixtureHeight - 2;
     for (NSNumber *valid in @[@NO, @YES]) {
         RestoreHeaderTestPeer *peer = [RestoreHeaderTestPeer new];
         __block NSNumber *result = nil;
         [peer verifyRestoredTip:tip completion:^(BOOL ok) { result = @(ok); }];
         XCTAssertEqualObjects(peer.locators, @[tip.blockHash]);
-        XCTAssertEqualObjects(peer.stopHash, BTC_HEADER_CHECKPOINT_HASH);
+        XCTAssertEqualObjects(peer.stopHash, [self blockAtIndex:0].blockHash);
         [peer acceptMessage:[self wireHeaders:@[parent]] type:MSG_HEADERS];
         [self drainPeerLoop];
         XCTAssertNil(result);
@@ -356,8 +380,8 @@
         XCTAssertEqual(chain.lastBlock.blockNo, 977761u);
 
         BTBlock *forged = [BTBlock blockWithMessage:wrongEnd];
-        forged.blockNo = BTC_HEADER_CHECKPOINT_HEIGHT;
-        [forged setValue:BTC_HEADER_CHECKPOINT_HASH forKey:@"blockHash"];
+        forged.blockNo = fixtureHeight;
+        [forged setValue:[self blockAtIndex:0].blockHash forKey:@"blockHash"];
         XCTAssertFalse([forged verifyDifficultyFromPreviousBlock:successor andTransitionTime:0]);
         BTBlock *later = [self blockAtIndex:0];
         later.blockNo += BLOCK_DIFFICULTY_INTERVAL;
@@ -368,7 +392,7 @@
 
 - (void)testHistoricalReplayContinuesBeyondTheFirstWindow {
     // Use a short hash-linked fixture with a known endpoint. The real pinned endpoint is tested above.
-    uint32_t start = BTC_HEADER_CHECKPOINT_HEIGHT - 4 * BLOCK_DIFFICULTY_INTERVAL;
+    uint32_t start = fixtureHeight - 4 * BLOCK_DIFFICULTY_INTERVAL;
     uint32_t count = 3 * BLOCK_DIFFICULTY_INTERVAL;
     HeaderTestPeer *peer = [self startPeerAtHeight:977762];
     [peer acceptMainnetHeaders:[self wireHeaders:self.headers]];
@@ -799,7 +823,7 @@
 }
 
 - (HeaderTestManager *)managerWithVerifiedTipAtIndex:(uint32_t)index {
-    HeaderTestPeer *peer = [self startPeerAtHeight:BTC_HEADER_CHECKPOINT_HEIGHT + index];
+    HeaderTestPeer *peer = [self startPeerAtHeight:fixtureHeight + index];
     [peer acceptMainnetHeaders:[self wireHeaders:[self.headers subarrayWithRange:NSMakeRange(0, index + 1)]]];
     HeaderTestChain *chain = [HeaderTestChain new];
     chain.lastBlock = [self blockAtIndex:index];
@@ -808,6 +832,195 @@
     manager.blockChain = (id)chain;
     [[manager valueForKey:@"mutableConnectedPeers"] addObject:peer];
     return manager;
+}
+
+- (NSArray<NSData *> *)nextPeriodHeaders {
+    // Consecutive BTC headers at 979776 and 979777.
+    NSData *first = (@"00e0a628f35c793db65a724843b054e894fe3aca2b233df807b901000000000000000000"
+                     @"07c800182295e6278f4f7478317b213d1b542c2dde120eafe214855d495c94add8f41c6b09170217400abc28").hexToData;
+    NSData *second = (@"00c018202483cb1791d39852419134a112740c0c798d20ef67c000000000000000000000"
+                      @"ff485d02f0ee946ab948aea67e0d1942867f5ee01457c8bd8712b3ac6d92e1c46ff51c6b09170217a8e28a03").hexToData;
+    return @[first, second];
+}
+
+- (void)testNewSPVBoundaryStartsPeerProofAndResumesInsideFirstPeriod {
+    NSArray *headers = self.nextPeriodHeaders;
+    NSData *first = headers.firstObject, *second = headers.lastObject;
+    BTBlock *seed = [BTBlock blockWithMessage:first];
+    seed.blockNo = 979776;
+    seed.isMain = YES;
+    BTBlock *tip = [BTBlock blockWithMessage:second];
+    tip.blockNo = seed.blockNo + 1;
+    tip.isMain = YES;
+    BTBlockChain *chain = BTBlockChain.instance;
+    BTBlock *previous = chain.spvCheckpoint;
+    [chain setValue:seed forKey:@"spvCheckpoint"];
+    @try {
+        HeaderTestPeer *wrong = [self startPeerAtHeight:tip.blockNo];
+        XCTAssertEqualObjects(wrong.locators, @[seed.blockPrev]);
+        [wrong acceptMainnetHeaders:[self wireHeaders:@[second]]];
+        XCTAssertTrue(wrong.closed);
+
+        HeaderTestPeer *peer = [self startPeerAtHeight:tip.blockNo];
+        [peer acceptMainnetHeaders:[self wireHeaders:@[first, second]]];
+        XCTAssertEqual(peer.versionLastBlock, tip.blockNo);
+        XCTAssertTrue([peer matchesVerifiedHash:seed.blockHash atHeight:seed.blockNo]);
+        XCTAssertTrue([peer matchesVerifiedHash:tip.blockHash atHeight:tip.blockNo]);
+        ResumeBlockProvider *db = [ResumeBlockProvider new];
+        db.blocks = @[tip, seed];
+        NSData *record = [peer resumeRecordForBlock:tip];
+        XCTAssertNotNil(record);
+        XCTAssertEqualObjects([BTPeer restoreHeaders:record provider:db], [peer valueForKey:@"verifiedHeaders"]);
+
+        HeaderTestPeer *next = [self startPeerAtHeight:tip.blockNo];
+        XCTAssertEqualObjects(next.locators.firstObject, seed.blockHash);
+        [next acceptMainnetHeaders:[self wireHeaders:@[second]]];
+        XCTAssertEqual(next.versionLastBlock, tip.blockNo);
+        XCTAssertTrue(next.hasBestVerifiedWork);
+    } @finally {
+        [chain setValue:previous forKey:@"spvCheckpoint"];
+    }
+}
+
+- (void)testMisplacedSeedRequiresTwoDistinctPeersAndOnlyOneStoredBlock {
+    [self checkMisplacedSeedWithHeaders:self.nextPeriodHeaders tipHeight:979777 expectedHeight:979776];
+}
+
+- (void)testSeedOffByOneRechecksTheOriginalBoundary {
+    [self checkMisplacedSeedWithHeaders:@[self.headers[1], self.headers[2]]
+                             tipHeight:fixtureHeight + 2 expectedHeight:fixtureHeight];
+}
+
+- (void)checkMisplacedSeedWithHeaders:(NSArray *)headers tipHeight:(uint32_t)tipHeight expectedHeight:(uint32_t)height {
+    BTBlock *seed = [BTBlock blockWithMessage:headers.firstObject];
+    seed.blockNo = fixtureHeight;
+    [BTBlockChain.instance setValue:seed forKey:@"spvCheckpoint"];
+    HeaderBatchChain *chain = [HeaderBatchChain new];
+    chain.stored = [@{seed.blockHash:seed} mutableCopy];
+    [chain setValue:seed forKey:@"lastBlock"];
+    [chain setValue:seed forKey:@"spvCheckpoint"];
+    HeaderTestManager *manager = [HeaderTestManager new];
+    manager.running = YES;
+    manager.blockChain = chain;
+    for (NSNumber *address in @[@1, @1, @2]) {
+        HeaderTestPeer *peer = [self startPeerAtHeight:tipHeight];
+        peer.walletChain = chain;
+        [peer setValue:address forKey:@"peerAddress"];
+        [peer acceptMainnetHeaders:[self wireHeaders:headers]];
+        [peer acceptMainnetHeaders:[self wireHeaders:@[]]];
+        XCTAssertTrue(peer.closed);
+        XCTAssertEqual(peer.suggestedCheckpoint.blockNo, height);
+        XCTAssertEqualObjects(peer.suggestedCheckpoint.blockHash, seed.blockHash);
+        [manager checkInitialHeightFromPeer:peer];
+        XCTAssertEqual(manager.pendingHeightCheck != nil, address.intValue == 2);
+    }
+    BTBlock *candidate = manager.pendingHeightCheck;
+    chain.stored[[self blockAtIndex:2].blockHash] = [self blockAtIndex:2];
+    BTBlock *confirmed = height == fixtureHeight ? [self blockAtIndex:0] : candidate;
+    [manager confirmInitialBlock:confirmed forHeightCheck:candidate];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(chain.lastBlock, seed);
+}
+
+- (void)testCompletedSingleBlockWalletCanRecheckOnlyTheSameHeight {
+    BTBlock *seed = [self blockAtIndex:0];
+    HeaderBatchChain *chain = [HeaderBatchChain new];
+    chain.stored = [@{seed.blockHash:seed} mutableCopy];
+    [chain setValue:seed forKey:@"lastBlock"];
+    [chain setValue:seed forKey:@"spvCheckpoint"];
+    HeaderTestManager *manager = [HeaderTestManager new];
+    manager.running = YES;
+    manager.alreadySynced = YES;
+    manager.blockChain = chain;
+    [manager setValue:@YES forKey:@"connected"];
+    HeaderTestPeer *live = [self startPeerAtHeight:fixtureHeight];
+    [live acceptMainnetHeaders:[self wireHeaders:@[self.headers.firstObject]]];
+    for (NSNumber *address in @[@1, @2]) {
+        HeaderTestPeer *peer = [self startPeerAtHeight:fixtureHeight + 1];
+        peer.walletChain = chain;
+        [peer setValue:address forKey:@"peerAddress"];
+        [peer acceptMainnetHeaders:[self wireHeaders:self.nextPeriodHeaders]];
+        XCTAssertTrue(peer.closed);
+        peer.suggestedCheckpoint.blockNo += BLOCK_DIFFICULTY_INTERVAL;
+        [manager checkInitialHeightFromPeer:peer];
+        XCTAssertNil(manager.pendingHeightCheck);
+        peer.suggestedCheckpoint.blockNo = fixtureHeight;
+        [[manager valueForKey:@"mutableConnectedPeers"] addObject:live];
+        [manager checkInitialHeightFromPeer:peer];
+        XCTAssertNil(manager.pendingHeightCheck);
+        [[manager valueForKey:@"mutableConnectedPeers"] removeObject:live];
+        [manager checkInitialHeightFromPeer:peer];
+        XCTAssertEqual(manager.pendingHeightCheck != nil, address.intValue == 2);
+    }
+    XCTAssertEqual(chain.lastBlock, seed);
+}
+
+- (void)testLateRestoreCannotOverwriteProofForAnotherCheckpoint {
+    NSArray *headers = self.nextPeriodHeaders;
+    BTBlock *seed = [BTBlock blockWithMessage:headers.firstObject];
+    seed.blockNo = 979776;
+    BTBlock *tip = [BTBlock blockWithMessage:headers.lastObject];
+    tip.blockNo = 979777;
+    [BTBlockChain.instance setValue:nil forKey:@"spvCheckpoint"];
+    RestoreHeaderTestPeer *old = [RestoreHeaderTestPeer new], *current = [RestoreHeaderTestPeer new];
+    __block NSNumber *result = nil;
+    [old verifyRestoredTip:tip checkpoint:[self blockAtIndex:0] completion:^(BOOL ok) { XCTAssertFalse(ok); }];
+    [current verifyRestoredTip:tip checkpoint:seed completion:^(BOOL ok) { result = @(ok); }];
+    [old acceptMessage:[self wireHeaders:self.headers] type:MSG_HEADERS];
+    [self drainPeerLoop];
+    [current acceptMessage:[self wireHeaders:headers] type:MSG_HEADERS];
+    [self drainPeerLoop];
+    XCTAssertEqualObjects(result, @YES);
+    XCTAssertTrue(current.hasBestVerifiedWork);
+    // Identical headers at different claimed heights must not share locators.
+    BTBlock *wrong = [BTBlock blockWithMessage:headers.firstObject];
+    wrong.blockNo = fixtureHeight;
+    RestoreHeaderTestPeer *other = [RestoreHeaderTestPeer new];
+    [other verifyRestoredTip:tip checkpoint:wrong completion:^(BOOL ok) {}];
+    XCTAssertEqualObjects(other.locators, @[wrong.blockPrev]);
+    [other disconnectPeer];
+}
+
+- (void)testPartialBackupRequiresAnAuthenticatedIntermediateBoundary {
+    BTBlock *seed = [BTBlock blockWithMessage:self.nextPeriodHeaders.firstObject];
+    seed.blockNo = 979776;
+    [BTBlockChain.instance setValue:seed forKey:@"spvCheckpoint"];
+    HeaderTestPeer *peer = [self startPeerAtHeight:979777];
+    [peer acceptMainnetHeaders:[self wireHeaders:self.nextPeriodHeaders]];
+    BTBlock *boundary = [self blockAtIndex:0];
+    BTBlock *tip = [[BTBlock alloc] initWithBlockNo:fixtureHeight - 1 blockHash:boundary.blockPrev blockRoot:nil
+            blockVer:0 blockBits:0 blockNonce:0 blockTime:0 blockPrev:nil isMain:YES];
+    HeaderBatchChain *chain = [HeaderBatchChain new];
+    chain.stored = [@{tip.blockHash:tip} mutableCopy];
+    [chain setValue:tip forKey:@"lastBlock"];
+    HeaderTestManager *manager = [HeaderTestManager new];
+    manager.blockChain = chain;
+    [[manager valueForKey:@"mutableConnectedPeers"] addObject:peer];
+    XCTAssertEqual([chain relayedBlocks:@[boundary] registerMatches:nil], 0);
+    [peer setValue:@{@(fixtureHeight):boundary.blockHash} forKey:@"verifiedHistory"];
+    XCTAssertTrue([manager verifyRelayedBlocks:@[boundary] fromPeer:peer]);
+    XCTAssertEqual([chain relayedBlocks:@[boundary] registerMatches:nil], 1);
+    XCTAssertEqual(chain.lastBlock.blockNo, fixtureHeight);
+    XCTAssertFalse([[self blockAtIndex:0] verifyDifficultyFromPreviousBlock:tip andTransitionTime:0]);
+}
+
+- (void)testPartialBackupUsesTheVerifiedCheckpointTimeForTheNextRetarget {
+    BTBlock *seed = [self blockAtIndex:0];
+    BTBlock *next = [BTBlock blockWithMessage:self.nextPeriodHeaders.firstObject];
+    next.blockNo = seed.blockNo + BLOCK_DIFFICULTY_INTERVAL;
+    // A single retained parent with a timespan that yields the target of the next real boundary.
+    BTBlock *parent = [[BTBlock alloc] initWithBlockNo:next.blockNo - 1 blockHash:next.blockPrev blockRoot:nil
+            blockVer:0 blockBits:seed.blockBits blockNonce:0 blockTime:seed.blockTime + 1303123
+            blockPrev:seed.blockPrev isMain:YES];
+    HeaderBatchChain *chain = [HeaderBatchChain new];
+    chain.stored = [@{parent.blockHash:parent} mutableCopy];
+    [chain setValue:parent forKey:@"lastBlock"];
+    [chain setValue:nil forKey:@"spvCheckpoint"];
+    XCTAssertEqual([chain relayedBlockHeadersForMainChain:@[next]], 0);
+    [chain setValue:seed forKey:@"spvCheckpoint"];
+    XCTAssertEqual([chain relayedBlocks:@[[self alternateTipAfter:parent]] registerMatches:nil], 0);
+    XCTAssertEqual([chain relayedBlocks:@[next] registerMatches:nil], 1);
+    XCTAssertEqual(chain.lastBlock, next);
 }
 
 - (void)testResumeRecordRequiresExactContiguousWalletHeaders {

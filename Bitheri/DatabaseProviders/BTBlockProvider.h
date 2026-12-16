@@ -33,6 +33,7 @@
 - (NSMutableArray *)getBlocksFrom:(uint)blockNo;
 
 - (BTBlock *)getLastBlock;
+- (BTBlock *)getSPVBlockForHeight:(uint32_t)height;
 
 - (BTBlock *)getLastOrphanBlock;
 
@@ -43,6 +44,7 @@
 
 
 - (BOOL)insertInitialBlock:(BTBlock *)block;
+- (BOOL)replaceInitialBlock:(BTBlock *)seed withBlock:(BTBlock *)block;
 
 - (void)addBlock:(BTBlock *)block;
 

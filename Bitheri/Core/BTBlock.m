@@ -37,6 +37,7 @@
 //  THE SOFTWARE.
 
 #import "BTBlock.h"
+#import "BTBlockChain.h"
 #import "NSMutableData+Bitcoin.h"
 #import "NSData+Bitcoin.h"
 #import "NSData+Hash.h"
@@ -109,14 +110,9 @@ static uint32_t getCompact(const BIGNUM *bn) {
 // flag bits (little endian): 00001011 [merkleRoot = 1, m1 = 1, tx1 = 0, tx2 = 1, m2 = 0, byte padding = 000]
 // hashes: [tx1, tx2, m2]
 
-@implementation BTBlock
-
-+ (instancetype)mainnetCheckpoint {
-    NSData *header = (@"0040bf31bfddb3ed4ce890a6cd46f25dfc6c8b324096898e894c01000000000000000000"
-                      @"a65c6dc9d964e093e833374e7905849eef42f34000bc039f960f9e2d8c4d5edc6012096ba3f00117c42a2697").hexToData;
-    BTBlock *block = [self blockWithMessage:header];
-    block.blockNo = BTC_HEADER_CHECKPOINT_HEIGHT;
-    return block;
+@implementation BTBlock {
+    uint32_t _verifiedHistoricalHeight;
+    BTBlock *_historyCheckpoint;
 }
 
 // message can be either a merkleblock or header message
@@ -280,6 +276,15 @@ static uint32_t getCompact(const BIGNUM *bn) {
     return result;
 }
 
+- (BOOL)matchesHistoricalHash:(NSData *)hash atHeight:(uint32_t)height {
+    if (![hash isEqual:_blockHash]) return NO;
+    if (height && height % BLOCK_DIFFICULTY_INTERVAL == 0) {
+        _verifiedHistoricalHeight = height;
+        _historyCheckpoint = BTBlockChain.instance.spvCheckpoint;
+    }
+    return YES;
+}
+
 // The difficulty target algorithm works as follows:
 // The target must be the same as in the previous block unless the block's height is a multiple of 2016. Every 2016
 // blocks there is a difficulty transition where a new difficulty is calculated. The new target is the previous target
@@ -293,9 +298,12 @@ static uint32_t getCompact(const BIGNUM *bn) {
 #if BITCOIN_TESTNET
         return NO;
 #else
-        // A pruned wallet may have the checkpoint parent but lack the start of its period.
-        return _blockNo == BTC_HEADER_CHECKPOINT_HEIGHT && [_blockPrev isEqual:BTC_HEADER_CHECKPOINT_PARENT] &&
-                _blockRoot.length == 32 && [_blockHash isEqual:BTC_HEADER_CHECKPOINT_HASH] &&
+        // A partial backup may lack the start of the first period it replays.
+        BTBlock *checkpoint = BTBlockChain.instance.spvCheckpoint;
+        if (_blockNo < checkpoint.blockNo && _verifiedHistoricalHeight == _blockNo && _historyCheckpoint == checkpoint)
+            return _blockRoot.length == 32 && [self.toDataWithHash.SHA256_2 isEqual:_blockHash] && self.valid;
+        return checkpoint && _blockNo == checkpoint.blockNo && [_blockPrev isEqual:checkpoint.blockPrev] &&
+                _blockRoot.length == 32 && [_blockHash isEqual:checkpoint.blockHash] &&
                 [self.toDataWithHash.SHA256_2 isEqual:_blockHash];
 #endif
     }

@@ -26,11 +26,16 @@
 
 @property(nonatomic, strong) NSMutableDictionary *singleBlocks;
 @property(nonatomic, strong, readonly) BTBlock *lastBlock;
+@property(atomic, strong, readonly) BTBlock *spvCheckpoint;
 
 
 + (instancetype)instance;
 
++ (BOOL)isValidSPVBlock:(BTBlock *)block;
 - (BOOL)addSPVBlock:(BTBlock *)block;
+// Set a starting point for an existing wallet without moving or replacing its SQLite tip.
+- (BOOL)useSPVCheckpoint:(BTBlock *)block;
+- (BOOL)correctInitialBlock:(BTBlock *)confirmed;
 
 - (BTBlock *)getBlock:(NSData *)blockHash;
 

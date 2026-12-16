@@ -69,8 +69,6 @@
 @property(nonatomic, readonly, getter = toData) NSData *data;
 
 // message can be either a merkle block or header message
-+ (instancetype)mainnetCheckpoint;
-
 + (instancetype)blockWithMessage:(NSData *)message;
 
 - (instancetype)initWithMessage:(NSData *)message;
@@ -88,6 +86,9 @@
 
 // 32-byte unsigned big-endian cumulative work, or nil if calculation failed.
 - (NSData *)chainWorkAfter:(NSData *)previousWork;
+
+// The expected hash must come from the peer's completed proof up to the SPV checkpoint.
+- (BOOL)matchesHistoricalHash:(NSData *)hash atHeight:(uint32_t)height;
 
 // Verifies the block difficulty target is correct for the block's position in the chain. Transition time may be 0 if
 // height is not a multiple of BLOCK_DIFFICULTY_INTERVAL.

@@ -1,6 +1,8 @@
 #import <XCTest/XCTest.h>
 #import <objc/runtime.h>
 #import "BTPeerManager.h"
+#import "BTBloomFilter.h"
+#import "BTPeerProvider.h"
 #import "BTBlockProvider.h"
 #import "BTTxProvider.h"
 #import "BTSettings.h"
@@ -16,12 +18,16 @@
 #import "FMDatabaseAdditions.h"
 
 @interface BTPeer (MainnetTests)
+@property(atomic, readonly) int64_t feeFilter;
 - (NSData *)resumeRecordForBlock:(BTBlock *)block;
 + (NSData *)restoreHeaders:(NSData *)record provider:(BTBlockProvider *)provider;
 - (BTBlock *)localChainTip;
 - (void)disconnectWithError:(NSError *)error;
 - (void)acceptVersionMessage:(NSData *)message;
 - (void)acceptVerAckMessage:(NSData *)message;
+- (void)acceptFeeFilterMessage:(NSData *)message;
+- (void)acceptInvMessage:(NSData *)message;
+- (void)acceptNotFoundMessage:(NSData *)message;
 - (void)finishHandshake;
 - (void)acceptMessage:(NSData *)message type:(NSString *)type;
 - (void)acceptMainnetHeaders:(NSData *)message;
@@ -31,6 +37,11 @@
 @end
 
 @interface BTPeerManager (MainnetTests)
+- (NSArray *)bestPeersWithMaxPeerCount:(int)maxPeerCount;
+- (void)tryNextFeePeer;
+- (NSArray *)feeProbeBatchFrom:(NSArray *)peers;
+- (BTPeer *)feeStandby;
+- (void)feeSearchActivityChanged:(NSNotification *)notification;
 - (void)checkInitialHeightFromPeer:(BTPeer *)peer;
 - (void)scheduleSyncTimeoutAfter:(NSTimeInterval)delay;
 - (void)syncStopped:(BOOL)notify;
@@ -57,9 +68,13 @@
 @property BOOL requestedMempool;
 @property(copy) NSArray *requestedTx;
 @property(copy) NSArray *requestedBlocks;
+- (void)requestRelayTransaction:(NSData *)hash;
 @end
 
 @implementation HeaderTestPeer
+- (void)requestRelayTransaction:(NSData *)hash {
+    [super sendGetDataMessageWithTxHashes:@[hash] andBlockHashes:@[]];
+}
 - (BTBlock *)localChainTip { return self.walletChain ? self.walletChain.lastBlock : [super localChainTip]; }
 - (void)sendHeadersRequest:(NSArray *)locators stop:(NSData *)hashStop {
     self.locators = locators;
@@ -173,17 +188,35 @@
 @end
 
 @interface DiscoveryTestManager : HeaderTestManager
+@property(copy) NSArray *feeSeeds;
+@property(copy) NSArray *ordinarySeeds;
+@property NSUInteger ordinaryLookups;
+@property NSUInteger bloomLookups;
 @property NSUInteger searches;
 @property(strong) XCTestExpectation *retry;
 @property(strong) NSMutableArray *pendingLimits;
+@property int peerLimit;
+@property BOOL backgroundDuringLookup;
 @end
 
 @implementation DiscoveryTestManager
+- (NSArray *)peersFromDNSWithBloom:(BOOL)bloom {
+    if (!bloom) {
+        self.ordinaryLookups++;
+        return self.ordinarySeeds ?: @[];
+    }
+    self.bloomLookups++;
+    if (self.backgroundDuringLookup) {
+        [self feeSearchActivityChanged:[NSNotification notificationWithName:UIApplicationDidEnterBackgroundNotification object:nil]];
+    }
+    return self.feeSeeds ?: @[];
+}
 - (void)maxPeerCountWithCompletion:(void (^)(int))completion {
     if (self.pendingLimits) [self.pendingLimits addObject:[completion copy]];
-    else completion(2);
+    else completion(self.peerLimit ?: 2);
 }
 - (NSArray *)bestPeersWithMaxPeerCount:(int)count {
+    if (self.ordinarySeeds) return [super bestPeersWithMaxPeerCount:count];
     if (++self.searches == 2) [self.retry fulfill];
     return @[];
 }
@@ -199,6 +232,33 @@
 - (void)connectError {}
 - (void)sendFilterLoadMessage:(NSData *)filter { [self.messages addObject:filter]; }
 - (void)sendMemPoolMessage { [self.messages addObject:@"mempool"]; }
+@end
+
+@interface FeeTestPeer : DiscoveryTestPeer
+@property(copy) NSData *probeFilter;
+@property(strong) XCTestExpectation *started;
+@end
+
+@implementation FeeTestPeer
+- (void)connectPeer {
+    [self connectWithVersion:70016 services:NODE_NETWORK | NODE_BLOOM | NODE_WITNESS];
+    [self.started fulfill];
+}
+- (void)connectWithVersion:(uint32_t)protocol services:(uint64_t)services {
+    self.messages = [NSMutableArray array];
+    [self setValue:@(BTPeerStatusConnecting) forKey:@"status"];
+    NSMutableData *version = [NSMutableData data];
+    [version appendUInt32:protocol];
+    [version appendUInt64:services];
+    [version increaseLengthBy:69];
+    [version appendUInt32:977762];
+    [version appendUInt8:1];
+    [self acceptVersionMessage:version];
+    if (!self.closed) [self acceptVerAckMessage:nil];
+}
+- (void)sendMessage:(NSData *)message type:(NSString *)type {
+    if ([type isEqual:MSG_FILTERLOAD]) self.probeFilter = message;
+}
 @end
 
 @interface BTHDAccount (ChangeTests)
@@ -783,7 +843,7 @@ static const uint32_t fixtureHeight = 977760;
     [peer setValue:@(BTPeerStatusConnecting) forKey:@"status"];
     NSMutableData *version = [NSMutableData data];
     [version appendUInt32:70016];
-    [version appendUInt64:0xc09];
+    [version appendUInt64:0xc09 | NODE_BLOOM];
     [version increaseLengthBy:69];
     [version appendUInt32:height];
     [version appendUInt8:1];
@@ -806,6 +866,642 @@ static const uint32_t fixtureHeight = 977760;
     return [[BTBlock alloc] initWithBlockNo:ancestor.blockNo + 1 blockHash:[NSMutableData dataWithLength:32]
             blockRoot:nil blockVer:0 blockBits:ancestor.blockBits blockNonce:0 blockTime:ancestor.blockTime + 600
             blockPrev:ancestor.blockHash isMain:YES];
+}
+
+- (void)testFeeFilterWireBoundaryAndInvalidMessages {
+    XCTAssertGreaterThanOrEqual(PROTOCOL_VERSION, 70013);
+    XCTAssertEqual(MIN_PROTO_VERSION, 70001);
+    FeeTestPeer *peer = [[FeeTestPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:0];
+    NSData *target = @"6400000000000000".hexToData;
+    [peer acceptFeeFilterMessage:target];
+    XCTAssertEqual(peer.feeFilter, -1);
+    XCTAssertFalse(peer.isHighFeeRelay);
+    XCTAssertFalse(peer.isLowFeeRelay);
+    [peer connectPeer];
+    XCTAssertTrue(peer.checkingMainnetHeaders); // normal peers do not wait for a fee message
+    [peer setValue:@70012 forKey:@"version"];
+    [peer acceptFeeFilterMessage:target];
+    XCTAssertEqual(peer.feeFilter, -1);
+    [peer setValue:@70013 forKey:@"version"];
+    [peer setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+    [peer acceptMessage:target type:MSG_FEEFILTER];
+    [self drainPeerLoop];
+    XCTAssertEqual(peer.feeFilter, 100);
+    XCTAssertTrue(peer.isLowFeeRelay);
+    XCTAssertEqual(peer.requests, 1u);
+    [peer acceptMainnetHeaders:[self wireHeaders:self.headers]];
+    [peer setValue:[self blockAtIndex:2] forKey:@"currentBlock"];
+    for (NSString *hex in @[@"01", @"000000000000000000", @"ffffffffffffffff", @"0140075af0750700"]) {
+        [peer acceptMessage:hex.hexToData type:MSG_FEEFILTER];
+    }
+    [self drainPeerLoop];
+    XCTAssertEqual(peer.feeFilter, 100);
+    XCTAssertNotNil([peer valueForKey:@"currentBlock"]);
+    [peer acceptFeeFilterMessage:@"e703000000000000".hexToData]; // 999 sat/kvB
+    XCTAssertTrue(peer.isLowFeeRelay);
+    XCTAssertFalse(peer.isHighFeeRelay);
+    [peer acceptFeeFilterMessage:@"e803000000000000".hexToData]; // 1000 sat/kvB
+    XCTAssertTrue(peer.isHighFeeRelay);
+    XCTAssertFalse(peer.isLowFeeRelay);
+    [peer acceptFeeFilterMessage:@"0000000000000000".hexToData];
+    XCTAssertTrue(peer.isLowFeeRelay);
+    XCTAssertFalse(peer.closed);
+}
+
+- (void)testBloomSupportIsRequiredForPublicPeersButNotLegacyOrCustomNodes {
+    FeeTestPeer *noBloom = [FeeTestPeer new];
+    [noBloom connectWithVersion:70011 services:NODE_NETWORK | NODE_WITNESS];
+    XCTAssertTrue(noBloom.closed);
+    XCTAssertEqual(noBloom.requests, 0u);
+    FeeTestPeer *oldProbe = [FeeTestPeer new];
+    oldProbe.feeProbe = YES;
+    [oldProbe connectWithVersion:70012 services:NODE_BLOOM];
+    XCTAssertTrue(oldProbe.closed);
+    XCTAssertNil(oldProbe.probeFilter);
+    for (NSNumber *custom in @[@YES, @NO]) {
+        FeeTestPeer *peer = [FeeTestPeer new];
+        peer.customPeer = custom.boolValue;
+        [peer connectWithVersion:custom.boolValue ? 70016 : 70010 services:NODE_NETWORK];
+        XCTAssertEqual(peer.requests, 1u);
+        XCTAssertFalse(peer.closed);
+        [peer disconnectPeer];
+    }
+}
+
+- (DiscoveryTestManager *)feeManager {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    // A successful probe persists its address. Never reuse peers from another test or a simulator wallet.
+    BTDatabaseManager *schema = BTDatabaseManager.instance;
+    FMDatabaseQueue *original = schema.getTxDbQueue;
+    FMDatabaseQueue *isolated = [FMDatabaseQueue databaseQueueWithPath:@":memory:"];
+    [isolated inDatabase:^(FMDatabase *db) {
+        XCTAssertTrue([db executeUpdate:[schema valueForKey:@"peersSql"]]);
+    }];
+    [schema setValue:isolated forKey:@"txQueue"];
+    [self addTeardownBlock:^{
+        [schema setValue:original forKey:@"txQueue"];
+        [isolated close];
+    }];
+    manager.running = manager.alreadySynced = YES;
+    [manager setValue:@YES forKey:@"connected"];
+    [manager setValue:@(UIApplicationStateActive) forKey:@"appState"];
+    HeaderTestChain *chain = [HeaderTestChain new];
+    chain.lastBlock = [self blockAtIndex:2];
+    manager.blockChain = (id)chain;
+    for (int i = 1; i <= BTSettings.instance.maxPeerConnections; i++) {
+        FeeTestPeer *peer = [[FeeTestPeer alloc] initWithAddress:i port:8333 timestamp:0 services:0];
+        [peer connectPeer];
+        [peer acceptFeeFilterMessage:@"e803000000000000".hexToData];
+        [peer acceptMainnetHeaders:[self wireHeaders:self.headers]];
+        [[manager valueForKey:@"mutableConnectedPeers"] addObject:peer];
+        peer.delegate = manager;
+        if (i == 1) manager.downloadPeer = peer;
+    }
+    XCTAssertEqualObjects(manager.blocksRemainingForSend, @0);
+    return manager;
+}
+
+- (void)startFeeSearch:(DiscoveryTestManager *)manager candidates:(NSArray<FeeTestPeer *> *)peers {
+    manager.feeSeeds = peers;
+    peers.firstObject.started = [self expectationWithDescription:@"first fee probe"];
+    [manager tryNextFeePeer];
+    [self waitForExpectationsWithTimeout:2 handler:nil];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+}
+
+- (void)testFeeProbeKeepsPeerUntilRequestedTransactionsArriveOrExpire {
+    DiscoveryTestManager *manager = [self feeManager];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    NSMutableSet *peers = [manager valueForKey:@"mutableConnectedPeers"];
+    [peers removeObject:[manager feeStandby]];
+    for (BTPeer *other in peers) if (other != manager.downloadPeer) [other setValue:@YES forKey:@"pendingBlockData"];
+
+    // Use the real inv/getdata path without opening a socket.
+    BTPeer *peer = [[BTPeer alloc] initWithAddress:98 port:8333 timestamp:0 services:NODE_NETWORK | NODE_WITNESS];
+    [peer setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    [peer setValue:@1000 forKey:@"feeFilter"];
+    [peer setValue:[NSMutableOrderedSet orderedSet] forKey:@"knownTxHashes"];
+    [peer setValue:[NSMutableArray array] forKey:@"invBlockHashes"];
+    [peer sendFilterLoadMessage:@"01".hexToData];
+    [peers addObject:peer];
+    XCTAssertEqual([manager feeStandby], peer);
+    FeeTestPeer *probe = [[FeeTestPeer alloc] initWithAddress:99 port:8333 timestamp:0 services:0];
+    [self startFeeSearch:manager candidates:@[probe]];
+    NSData *message = @"010000000101000000000000000000000000000000000000000000000000000000000000000000000000ffffffff011027000000000000015100000000".hexToData;
+    NSData *hash = [BTTx transactionWithMessage:message].txHash;
+    NSMutableData *inv = [NSMutableData data];
+    [inv appendVarInt:1];
+    [inv appendUInt32:1];
+    [inv appendData:hash];
+    [peer acceptInvMessage:inv];
+    XCTAssertFalse(peer.isIdleForReplacement);
+    [probe acceptFeeFilterMessage:@"6400000000000000".hexToData];
+    [probe acceptMainnetHeaders:[self wireHeaders:self.headers]];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertTrue(probe.closed);
+    XCTAssertTrue([manager.connectedPeers containsObject:peer]);
+    XCTAssertEqual(peer.status, BTPeerStatusConnected);
+
+    // Completing a different request must not release this one.
+    NSData *other = [self blockAtIndex:1].blockHash;
+    [peer sendGetDataMessageWithTxHashes:@[other] andBlockHashes:@[]];
+    NSMutableData *missing = [NSMutableData data];
+    [missing appendVarInt:1];
+    [missing appendUInt32:0x40000001];
+    [missing appendData:other];
+    [peer acceptNotFoundMessage:missing];
+    XCTAssertFalse(peer.isIdleForReplacement);
+    [peer setValue:[NSMutableOrderedSet orderedSetWithObject:hash] forKey:@"currentTxHashes"];
+    [peer acceptTxMessage:message];
+    XCTAssertTrue(peer.isIdleForReplacement);
+    [peer sendGetDataMessageWithTxHashes:@[hash] andBlockHashes:@[]];
+    [peer acceptNotFoundMessage:inv];
+    XCTAssertTrue(peer.isIdleForReplacement);
+    [peer sendGetDataMessageWithTxHashes:@[hash] andBlockHashes:@[]];
+    XCTAssertFalse(peer.isIdleForReplacement);
+    [peer setValue:@0 forKey:@"relayTxDeadline"];
+    XCTAssertTrue(peer.isIdleForReplacement);
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testFeeSearchResumesAfterTransaction {
+    [self checkFeeSearchAfterRelay:MSG_TX];
+}
+
+- (void)testFeeSearchResumesAfterNotFound {
+    [self checkFeeSearchAfterRelay:MSG_NOTFOUND];
+}
+
+- (void)testFeeSearchResumesAfterRelayTimeout {
+    [self checkFeeSearchAfterRelay:nil];
+}
+
+- (void)checkFeeSearchAfterRelay:(NSString *)response {
+    if ([response isEqual:MSG_TX] && !BTAddressManager.instance.isReady) {
+        XCTestExpectation *ready = [self expectationWithDescription:@"wallet addresses loaded"];
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            [BTAddressManager.instance initAddress];
+            [ready fulfill];
+        });
+        [self waitForExpectationsWithTimeout:5 handler:nil];
+    }
+    DiscoveryTestManager *manager = [self feeManager];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    manager.registered = [NSMutableArray array];
+    FeeTestPeer *first = [[FeeTestPeer alloc] initWithAddress:101 port:8333 timestamp:0 services:0];
+    FeeTestPeer *next = [[FeeTestPeer alloc] initWithAddress:102 port:8333 timestamp:0 services:0];
+    [self startFeeSearch:manager candidates:@[first, next]];
+    NSData *message = @"010000000101000000000000000000000000000000000000000000000000000000000000000000000000ffffffff011027000000000000015100000000".hexToData;
+    NSData *hash = [BTTx transactionWithMessage:message].txHash;
+    NSMutableSet *standbys = manager.connectedPeers.mutableCopy;
+    [standbys removeObject:manager.downloadPeer];
+    for (FeeTestPeer *peer in standbys) {
+        [peer requestRelayTransaction:hash];
+        if (!response) [peer setValue:@(NSDate.timeIntervalSinceReferenceDate + 0.5) forKey:@"relayTxDeadline"];
+    }
+    next.started = [self expectationWithDescription:@"continue the same candidate list"];
+    [first acceptFeeFilterMessage:@"e803000000000000".hexToData];
+    [manager peer:first disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertFalse(next.feeProbe);
+    if ([response isEqual:MSG_TX]) {
+        for (FeeTestPeer *peer in standbys) [peer acceptTxMessage:message];
+    } else if ([response isEqual:MSG_NOTFOUND]) {
+        NSMutableData *missing = [NSMutableData data];
+        [missing appendVarInt:1];
+        [missing appendUInt32:1];
+        [missing appendData:hash];
+        for (FeeTestPeer *peer in standbys) [peer acceptNotFoundMessage:missing];
+    }
+    [self waitForExpectationsWithTimeout:3 handler:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.registered.count, [response isEqual:MSG_TX] ? standbys.count : 0);
+    XCTAssertTrue(next.feeProbe);
+    XCTAssertEqual(manager.bloomLookups, 1u);
+    XCTAssertEqualObjects(manager.blocksRemainingForSend, @0);
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testNonBloomPeerCannotImmediatelyReenterThroughDNSOrCache {
+    DiscoveryTestManager *manager = [self feeManager];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    NSMutableSet *peers = [manager valueForKey:@"mutableConnectedPeers"];
+    [peers removeAllObjects];
+    manager.downloadPeer = nil;
+    FeeTestPeer *rejected = [[FeeTestPeer alloc] initWithAddress:97 port:8333 timestamp:0 services:0];
+    [peers addObject:rejected];
+    [rejected connectWithVersion:70016 services:NODE_NETWORK | NODE_WITNESS];
+    XCTAssertTrue(rejected.closed);
+    FeeTestPeer *duplicate = [[FeeTestPeer alloc] initWithAddress:97 port:8333 timestamp:0 services:0];
+    [BTPeerProvider.instance addPeers:@[duplicate]];
+    manager.feeSeeds = manager.ordinarySeeds = @[duplicate];
+    [manager peer:rejected disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.connectedPeers.count, 0u);
+    XCTAssertNotNil([manager valueForKey:@"reconnectRetry"]);
+    XCTAssertEqual(manager.bloomLookups, 1u);
+    XCTAssertEqual(manager.ordinaryLookups, 1u);
+    XCTAssertEqual([manager feeProbeBatchFrom:@[duplicate]].count, 0u);
+    FeeTestPeer *other = [[FeeTestPeer alloc] initWithAddress:96 port:8333 timestamp:0 services:0];
+    manager.ordinarySeeds = @[duplicate, other];
+    XCTAssertEqualObjects([manager bestPeersWithMaxPeerCount:2], (@[other]));
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertNil([manager valueForKey:@"bloomCooldown"]);
+}
+
+- (void)testBloomCooldownExpiresAndRefillsAlongsideALivePeer {
+    DiscoveryTestManager *manager = [self feeManager];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    NSMutableSet *peers = [manager valueForKey:@"mutableConnectedPeers"];
+    BTPeer *live = manager.downloadPeer;
+    [peers intersectSet:[NSSet setWithObject:live]];
+    FeeTestPeer *rejected = [[FeeTestPeer alloc] initWithAddress:97 port:8333 timestamp:0 services:0];
+    [peers addObject:rejected];
+    [rejected connectWithVersion:70016 services:NODE_NETWORK];
+    FeeTestPeer *retry = [[FeeTestPeer alloc] initWithAddress:97 port:8333 timestamp:0 services:0];
+    manager.feeSeeds = manager.ordinarySeeds = @[retry];
+    retry.started = [self expectationWithDescription:@"retry after Bloom cooldown"];
+    [manager peer:rejected disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects(manager.connectedPeers, [NSSet setWithObject:live]);
+    XCTAssertNil([manager valueForKey:@"reconnectRetry"]);
+    [self waitForExpectationsWithTimeout:CONNECT_TIMEOUT + 3 handler:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual([manager.connectedPeers member:retry], retry);
+    XCTAssertEqual([manager.connectedPeers member:live], live);
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testForegroundRefillsOnlyVacantSlotsAndKeepsLivePeers {
+    DiscoveryTestManager *manager = [self feeManager];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    manager.pendingLimits = [NSMutableArray array];
+    [manager feeSearchActivityChanged:[NSNotification notificationWithName:UIApplicationDidEnterBackgroundNotification object:nil]];
+    [queue waitUntilAllOperationsAreFinished];
+    NSMutableSet *peers = [manager valueForKey:@"mutableConnectedPeers"];
+    for (BTPeer *p in manager.connectedPeers) {
+        if (peers.count <= BTSettings.instance.maxBackgroundPeerConnections) break;
+        if (p != manager.downloadPeer) [peers removeObject:p];
+    }
+    NSSet *live = manager.connectedPeers;
+    NSMutableArray *available = [NSMutableArray array];
+    for (uint32_t ip = 101; ip <= 104; ip++) {
+        [available addObject:[[FeeTestPeer alloc] initWithAddress:ip port:8333 timestamp:0 services:0]];
+    }
+    manager.feeSeeds = available;
+    manager.ordinarySeeds = @[];
+    NSNotification *active = [NSNotification notificationWithName:UIApplicationDidBecomeActiveNotification object:nil];
+    [manager feeSearchActivityChanged:active];
+    [manager feeSearchActivityChanged:active];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.pendingLimits.count, 1u);
+    void (^limit)(int) = manager.pendingLimits.firstObject;
+    [manager.pendingLimits removeAllObjects];
+    if (limit) limit(BTSettings.instance.maxPeerConnections);
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.connectedPeers.count, BTSettings.instance.maxPeerConnections);
+    for (BTPeer *p in live) XCTAssertEqual([manager.connectedPeers member:p], p);
+    XCTAssertTrue(manager.connected);
+    [manager stop];
+    [manager feeSearchActivityChanged:active];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.pendingLimits.count, 0u);
+    XCTAssertFalse(manager.running);
+}
+
+- (void)testForegroundRefillRespectsBackgroundLimitAfterDNS {
+    DiscoveryTestManager *manager = [self feeManager];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    NSSet *live = [NSSet setWithObjects:manager.downloadPeer, [manager feeStandby], nil];
+    [[manager valueForKey:@"mutableConnectedPeers"] intersectSet:live];
+    XCTAssertEqual(live.count, BTSettings.instance.maxBackgroundPeerConnections);
+    FeeTestPeer *candidate = [[FeeTestPeer alloc] initWithAddress:101 port:8333 timestamp:0 services:0];
+    manager.peerLimit = BTSettings.instance.maxPeerConnections;
+    manager.feeSeeds = @[candidate];
+    manager.ordinarySeeds = @[];
+    manager.backgroundDuringLookup = YES;
+    [manager feeSearchActivityChanged:[NSNotification notificationWithName:UIApplicationDidBecomeActiveNotification object:nil]];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.bloomLookups, 1u);
+    XCTAssertEqualObjects(manager.connectedPeers, live);
+    XCTAssertEqual(candidate.status, BTPeerStatusDisconnected);
+    XCTAssertNil([manager valueForKey:@"refillRetry"]);
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testForegroundRetriesEmptyDiscoveryWithoutDroppingLivePeers {
+    [self checkForegroundRefillWithFirstPeer:nil];
+}
+
+- (void)testForegroundContinuesAfterPartialDiscovery {
+    [self checkForegroundRefillWithFirstPeer:[[FeeTestPeer alloc] initWithAddress:100 port:8333 timestamp:0 services:0]];
+}
+
+- (void)checkForegroundRefillWithFirstPeer:(FeeTestPeer *)first {
+    DiscoveryTestManager *manager = [self feeManager];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    manager.peerLimit = BTSettings.instance.maxPeerConnections;
+    manager.feeSeeds = first ? @[first] : @[];
+    manager.ordinarySeeds = @[];
+    if (first) [manager setValue:@20 forKey:@"refillDelay"]; // previous unsuccessful attempts
+    NSMutableSet *peers = [manager valueForKey:@"mutableConnectedPeers"];
+    NSSet *live = [NSSet setWithObjects:manager.downloadPeer, [manager feeStandby], nil];
+    [peers intersectSet:live];
+    [manager feeSearchActivityChanged:[NSNotification notificationWithName:UIApplicationDidBecomeActiveNotification object:nil]];
+    [queue waitUntilAllOperationsAreFinished];
+    if (first) {
+        [first acceptFeeFilterMessage:@"e803000000000000".hexToData];
+        [first acceptMainnetHeaders:[self wireHeaders:self.headers]];
+        [queue waitUntilAllOperationsAreFinished];
+        XCTAssertEqual(first.status, BTPeerStatusConnected);
+        XCTAssertEqual(manager.connectedPeers.count, live.count + 1);
+    }
+    XCTAssertTrue(manager.connected);
+    XCTAssertEqual(manager.bloomLookups, 1u);
+    XCTAssertEqual(manager.ordinaryLookups, 1u);
+    for (BTPeer *peer in live) XCTAssertEqual([manager.connectedPeers member:peer], peer);
+    if (first) XCTAssertEqual([manager.connectedPeers member:first], first);
+    [self checkDelayedRefill:manager];
+}
+
+- (void)testFirstHandshakeResumesPartialForegroundDiscovery {
+    DiscoveryTestManager *manager = [self feeManager];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+    manager.downloadPeer = nil;
+    manager.peerLimit = BTSettings.instance.maxPeerConnections;
+    manager.ordinarySeeds = @[];
+    NSMutableArray *initial = [NSMutableArray array];
+    for (uint32_t ip = 111; ip <= 113; ip++) {
+        [initial addObject:[[FeeTestPeer alloc] initWithAddress:ip port:8333 timestamp:0 services:0]];
+    }
+    manager.feeSeeds = initial;
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertFalse(manager.connected);
+    XCTAssertNil([manager valueForKey:@"refillRetry"]);
+    for (FeeTestPeer *peer in initial) {
+        [peer acceptFeeFilterMessage:@"e803000000000000".hexToData];
+        [peer acceptMainnetHeaders:[self wireHeaders:self.headers]];
+        [queue waitUntilAllOperationsAreFinished];
+        XCTAssertNotNil([manager valueForKey:@"refillRetry"]);
+    }
+    XCTAssertEqual(manager.connectedPeers.count, initial.count);
+    [self checkDelayedRefill:manager];
+}
+
+- (void)testFailureLimitSchedulesRefillWithLivePeers {
+    DiscoveryTestManager *manager = [self feeManager];
+    manager.peerLimit = BTSettings.instance.maxPeerConnections;
+    manager.ordinarySeeds = @[];
+    BTPeer *failed = [manager feeStandby];
+    [manager setValue:@(MAX_CONNECT_FAILURE_COUNT - 1) forKey:@"connectFailure"];
+    [failed disconnectPeer];
+    [manager peer:failed disconnectedWithError:[NSError errorWithDomain:NSPOSIXErrorDomain code:1 userInfo:nil]];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects([manager valueForKey:@"connectFailure"], @(MAX_CONNECT_FAILURE_COUNT));
+    XCTAssertEqual(manager.bloomLookups, 0u);
+    XCTAssertEqual(manager.connectedPeers.count, manager.peerLimit - 1);
+    [self checkDelayedRefill:manager];
+}
+
+- (void)checkDelayedRefill:(DiscoveryTestManager *)manager {
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    NSSet *live = manager.connectedPeers;
+    NSUInteger lookups = manager.bloomLookups;
+    XCTAssertTrue(manager.connected);
+    XCTAssertNil([manager valueForKey:@"reconnectRetry"]);
+    XCTAssertNotNil([manager valueForKey:@"refillRetry"]);
+    XCTAssertEqualObjects([manager valueForKey:@"refillDelay"], @(CONNECT_TIMEOUT));
+    NSMutableArray *available = [NSMutableArray array];
+    for (uint32_t ip = 101; ip <= 104; ip++) {
+        [available addObject:[[FeeTestPeer alloc] initWithAddress:ip port:8333 timestamp:0 services:0]];
+    }
+    [available.firstObject setStarted:[self expectationWithDescription:@"refill vacant slots"]];
+    manager.feeSeeds = available;
+    [self waitForExpectationsWithTimeout:CONNECT_TIMEOUT + 3 handler:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.bloomLookups, lookups + 1);
+    XCTAssertEqual(manager.connectedPeers.count, manager.peerLimit);
+    for (BTPeer *peer in live) XCTAssertEqual([manager.connectedPeers member:peer], peer);
+    XCTAssertNil([manager valueForKey:@"refillRetry"]);
+    XCTAssertEqualObjects([manager valueForKey:@"refillDelay"], @0);
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testForegroundRefillYieldsToBackgroundAndLastPeerDisconnect {
+    DiscoveryTestManager *manager = [self feeManager];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    manager.feeSeeds = manager.ordinarySeeds = @[];
+    BTPeer *live = manager.downloadPeer;
+    [[manager valueForKey:@"mutableConnectedPeers"] intersectSet:[NSSet setWithObject:live]];
+    NSNotification *active = [NSNotification notificationWithName:UIApplicationDidBecomeActiveNotification object:nil];
+    [manager feeSearchActivityChanged:active];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertNotNil([manager valueForKey:@"refillRetry"]);
+    [manager feeSearchActivityChanged:[NSNotification notificationWithName:UIApplicationDidEnterBackgroundNotification object:nil]];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertNil([manager valueForKey:@"refillRetry"]);
+    [manager feeSearchActivityChanged:active];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertNotNil([manager valueForKey:@"refillRetry"]);
+    [live disconnectPeer];
+    [manager peer:live disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertNil([manager valueForKey:@"refillRetry"]);
+    XCTAssertNotNil([manager valueForKey:@"reconnectRetry"]);
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testFeeProbeDoesNotReplaceALivePeerUntilTipAndFeeAreVerified {
+    DiscoveryTestManager *manager = [self feeManager];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    NSSet *original = manager.connectedPeers;
+    FeeTestPeer *high = [[FeeTestPeer alloc] initWithAddress:101 port:8333 timestamp:0 services:0];
+    FeeTestPeer *low = [[FeeTestPeer alloc] initWithAddress:102 port:8333 timestamp:0 services:0];
+    FeeTestPeer *next = [[FeeTestPeer alloc] initWithAddress:103 port:8333 timestamp:0 services:0];
+    [self startFeeSearch:manager candidates:@[high, low, next]];
+    [manager tryNextFeePeer];
+    XCTAssertTrue(high.feeProbe);
+    XCTAssertFalse(low.feeProbe);
+    XCTAssertEqual(high.requests, 0u);
+    XCTAssertNotNil(high.probeFilter);
+    BTBloomFilter *filter = [BTBloomFilter filterWithMessage:high.probeFilter];
+    XCTAssertFalse([filter containsData:[self blockAtIndex:2].blockHash]);
+    XCTAssertEqual(filter.flags, BLOOM_UPDATE_NONE);
+    [high acceptFeeFilterMessage:@"e803000000000000".hexToData];
+    XCTAssertTrue(high.closed);
+    XCTAssertEqual(high.messages.count, 0u);
+    [manager peer:high disconnectedWithError:[NSError errorWithDomain:@"test" code:1 userInfo:nil]];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects([manager valueForKey:@"connectFailure"], @0);
+    [low acceptFeeFilterMessage:@"2c01000000000000".hexToData]; // 0.3 sat/vB qualifies
+    XCTAssertEqual(low.requests, 1u);
+    XCTAssertEqual(low.messages.count, 0u);
+    XCTAssertEqualObjects(original, manager.connectedPeers);
+    [low acceptMainnetHeaders:[self wireHeaders:self.headers]];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertFalse(low.feeProbe);
+    XCTAssertEqualObjects(low.messages, (@[@"01".hexToData, @"mempool"]));
+    XCTAssertEqual(manager.connectedPeers.count, original.count);
+    XCTAssertTrue([manager.connectedPeers containsObject:low]);
+    XCTAssertTrue([manager.connectedPeers containsObject:manager.downloadPeer]);
+    XCTAssertNil([manager feeStandby]);
+    XCTAssertFalse(next.feeProbe);
+    [low acceptFeeFilterMessage:@"e803000000000000".hexToData];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertTrue(next.feeProbe);
+    XCTAssertEqual(manager.bloomLookups, 1u);
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertTrue(next.closed);
+    XCTAssertNil([manager valueForKey:@"feeSearch"]);
+}
+
+- (void)testFeeProbeRejectsStaleTipAndBusyStandbysWithoutRepeatingTheSearch {
+    DiscoveryTestManager *manager = [self feeManager];
+    NSSet *original = manager.connectedPeers;
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    FeeTestPeer *stale = [[FeeTestPeer alloc] initWithAddress:103 port:8333 timestamp:0 services:0];
+    FeeTestPeer *busy = [[FeeTestPeer alloc] initWithAddress:104 port:8333 timestamp:0 services:0];
+    [self startFeeSearch:manager candidates:@[stale, busy]];
+    [stale acceptFeeFilterMessage:@"6400000000000000".hexToData];
+    [stale setValue:@977761 forKey:@"advertisedHeight"];
+    [stale acceptMainnetHeaders:[self wireHeaders:[self.headers subarrayWithRange:NSMakeRange(0, 2)]]];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertTrue(stale.closed);
+    XCTAssertEqual(stale.messages.count, 0u);
+    [manager peer:stale disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertTrue(busy.feeProbe);
+    [busy acceptFeeFilterMessage:@"6400000000000000".hexToData];
+    for (BTPeer *p in original) [p setValue:@YES forKey:@"pendingBlockData"];
+    [busy acceptMainnetHeaders:[self wireHeaders:self.headers]];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertTrue(busy.closed);
+    XCTAssertEqual(busy.messages.count, 0u);
+    XCTAssertEqualObjects(manager.connectedPeers, original);
+    for (BTPeer *p in original) [p setValue:@NO forKey:@"pendingBlockData"];
+    NSObject *search = [manager valueForKey:@"feeSearch"];
+    [manager peer:busy disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    [manager tryNextFeePeer];
+    XCTAssertNil([manager valueForKey:@"feeProbe"]);
+    XCTAssertEqual([manager valueForKey:@"feeSearch"], search);
+    XCTAssertEqual(manager.bloomLookups, 1u);
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testDiscoveryPrefersCachedThenBloomThenOrdinarySeedsWithoutClearingPeers {
+    DiscoveryTestManager *manager = [self feeManager];
+    BTPeer *cached = [[FeeTestPeer alloc] initWithAddress:31 port:8333 timestamp:0 services:0];
+    BTPeer *bloom = [[FeeTestPeer alloc] initWithAddress:32 port:8333 timestamp:0 services:0];
+    BTPeer *ordinary = [[FeeTestPeer alloc] initWithAddress:33 port:8333 timestamp:0 services:0];
+    [BTPeerProvider.instance addPeers:@[cached]];
+    manager.feeSeeds = @[cached, bloom];
+    manager.ordinarySeeds = @[ordinary];
+    XCTAssertEqualObjects([manager bestPeersWithMaxPeerCount:2], (@[cached, bloom]));
+    XCTAssertEqual(manager.ordinaryLookups, 0u);
+    XCTAssertEqualObjects([manager bestPeersWithMaxPeerCount:3].lastObject, ordinary);
+    XCTAssertEqual(manager.ordinaryLookups, 1u);
+    manager.feeSeeds = manager.ordinarySeeds = @[];
+    XCTAssertEqual([manager bestPeersWithMaxPeerCount:4].count, 3u);
+    XCTAssertEqual([BTPeerProvider.instance getPeersWithLimit:4].count, 3u);
+    [manager stop];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+}
+
+- (void)testFeeProbeBatchSkipsConnectedAbandonedAndDuplicateAddresses {
+    DiscoveryTestManager *manager = [self feeManager];
+    [[manager valueForKey:@"abandonPeers"] addObject:@200];
+    NSMutableArray *choices = [NSMutableArray array];
+    for (NSNumber *ip in @[@1, @200, @201, @201, @202, @203, @204, @205, @206, @207]) {
+        [choices addObject:[[FeeTestPeer alloc] initWithAddress:ip.unsignedIntValue port:18333 timestamp:0 services:0]];
+    }
+    XCTAssertEqualObjects([[manager feeProbeBatchFrom:choices] valueForKey:@"peerAddress"],
+            (@[@201, @202, @203, @204, @205, @206]));
+    [BTPeerProvider.instance addPeers:@[choices[0], choices[2], choices.lastObject]];
+    NSArray *fallback = [manager feeProbeBatchFrom:@[choices[4], choices[2]]];
+    XCTAssertEqualObjects([fallback valueForKey:@"peerAddress"], (@[@202, @201, @207]));
+    [manager stop];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+}
+
+- (void)testFeeProbeRequiresAFullSetOfExplicitlyHighFiltersAndRechecksBeforeSwapping {
+    DiscoveryTestManager *manager = [self feeManager];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    BTPeer *peer = manager.downloadPeer;
+    NSMutableSet *peers = [manager valueForKey:@"mutableConnectedPeers"];
+    [peers removeObject:peer];
+    XCTAssertNil([manager feeStandby]);
+    [peers addObject:peer];
+    [peer setValue:@(BTPeerStatusConnecting) forKey:@"status"];
+    XCTAssertNil([manager feeStandby]);
+    [peer setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    [peer setValue:@(-1) forKey:@"feeFilter"];
+    [manager tryNextFeePeer];
+    XCTAssertNil([manager valueForKey:@"feeSearch"]);
+    [peer acceptFeeFilterMessage:@"e703000000000000".hexToData];
+    XCTAssertNil([manager feeStandby]);
+    FeeTestPeer *candidate = [[FeeTestPeer alloc] initWithAddress:105 port:8333 timestamp:0 services:0];
+    manager.feeSeeds = @[candidate];
+    candidate.started = [self expectationWithDescription:@"last filter became high"];
+    [peer acceptFeeFilterMessage:@"e803000000000000".hexToData];
+    [self waitForExpectationsWithTimeout:2 handler:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertTrue(candidate.feeProbe);
+    [peer acceptFeeFilterMessage:@"6400000000000000".hexToData];
+    [candidate acceptFeeFilterMessage:@"6400000000000000".hexToData];
+    [candidate acceptMainnetHeaders:[self wireHeaders:self.headers]];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertTrue(candidate.closed);
+    XCTAssertEqual(candidate.messages.count, 0u);
+    XCTAssertFalse([manager.connectedPeers containsObject:candidate]);
+    [manager stop];
+    [manager peer:candidate disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertNil([manager valueForKey:@"feeSearch"]);
+    XCTAssertEqualObjects([manager valueForKey:@"connectFailure"], @0);
+}
+
+- (void)testFeeProbeDefersToSyncCustomPeersAndBackground {
+    DiscoveryTestManager *manager = [self feeManager];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    manager.synchronizing = YES;
+    [manager tryNextFeePeer];
+    manager.synchronizing = NO;
+    manager.customPeerDnsOrIp = @"localhost";
+    [manager tryNextFeePeer];
+    manager.customPeerDnsOrIp = nil;
+    [manager.downloadPeer setValue:@YES forKey:@"checkingMainnetHeaders"];
+    [manager tryNextFeePeer];
+    [manager.downloadPeer setValue:@NO forKey:@"checkingMainnetHeaders"];
+    XCTAssertNil([manager valueForKey:@"feeSearch"]);
+    FeeTestPeer *first = [[FeeTestPeer alloc] initWithAddress:106 port:8333 timestamp:0 services:0];
+    FeeTestPeer *second = [[FeeTestPeer alloc] initWithAddress:107 port:8333 timestamp:0 services:0];
+    [self startFeeSearch:manager candidates:@[first, second]];
+    [manager feeSearchActivityChanged:[NSNotification notificationWithName:UIApplicationDidEnterBackgroundNotification object:nil]];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertTrue(first.closed);
+    [manager peer:first disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertFalse(second.feeProbe);
+    [manager feeSearchActivityChanged:[NSNotification notificationWithName:UIApplicationDidBecomeActiveNotification object:nil]];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertTrue(second.feeProbe);
+    XCTAssertEqual(manager.bloomLookups, 1u);
+    XCTAssertEqualObjects(manager.blocksRemainingForSend, @0);
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
 }
 
 - (void)testPeerCannotStartAProofWithoutAnSPVCheckpoint {

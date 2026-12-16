@@ -37,6 +37,7 @@
 //  THE SOFTWARE.
 
 #import "BTPeer.h"
+#import "BTBloomFilter.h"
 #import "BTTx.h"
 #import "BTBlock.h"
 #import <arpa/inet.h>
@@ -55,6 +56,7 @@
 #define MAX_PEER_MANAGER_WAITING_TASK_COUNT (5)
 #define PEER_MANAGER_MAX_TASK_CHECKING_INTERVAL (0.1)
 #define BLOOMFILTER_UPDATE_BLOCK_INTERVAL (100)
+#define HIGH_FEE_FILTER 1000 // 1 sat/vB in BIP133 sat/kvB
 
 
 typedef enum {
@@ -149,6 +151,9 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
     BOOL _waitingForNormalHeaders;
     BOOL _retriedEmptyProbe;
     NSMutableSet<NSData *> *_bulkInventory;
+    NSMutableSet<NSData *> *_pendingRelayTxHashes;
+    NSTimeInterval _relayTxDeadline;
+    NSObject *_relayIdleCheck;
     NSMutableDictionary<NSNumber *, NSData *> *_buildingHistory;
     NSData *_historyTipHash;
     uint32_t _historyHeight, _historyStartHeight, _historyStopHeight;
@@ -170,6 +175,8 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 @property(atomic, strong) NSData *verifiedHeaders;
 @property(atomic, copy) NSDictionary<NSNumber *, NSData *> *verifiedHistory;
 @property(atomic, readwrite) BOOL checkingMainnetHeaders;
+@property(atomic) int64_t feeFilter; // -1 until advertised on this connection
+@property(atomic) BOOL pendingBlockData;
 @property(atomic) uint32_t announcedHeight;
 
 @property(nonatomic, strong) NSInputStream *inputStream;
@@ -192,6 +199,11 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 @end
 
 @implementation BTPeer
+
+- (instancetype)init {
+    if ((self = [super init])) _feeFilter = -1;
+    return self;
+}
 
 - (instancetype)initWithAddress:(uint32_t)address port:(uint16_t)port timestamp:(NSTimeInterval)timestamp
                        services:(uint64_t)services {
@@ -243,13 +255,20 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 
     // The manager owns retries. A per-socket observer could reopen a discarded peer.
     self.sentVerAck = self.gotVerAck = NO;
+    self.feeFilter = -1;
+    self.pendingBlockData = NO;
     _suggestedCheckpoint = nil;
     _verifiedTip = nil;
     self.verifiedHeaders = nil;
     self.verifiedHistory = nil;
     _buildingHistory = nil;
     _historyTipHash = nil;
-    @synchronized (self) { _bulkInventory = nil; }
+    @synchronized (self) {
+        _bulkInventory = nil;
+        _pendingRelayTxHashes = nil;
+        _relayTxDeadline = 0;
+        _relayIdleCheck = nil;
+    }
     self.checkingMainnetHeaders = NO;
     self.announcedHeight = 0;
     _buildingHeaders = nil;
@@ -345,8 +364,81 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
                                                              @"error nodes"}]];
 }
 
+// A missing advertisement is neither high nor low. Never filter wallet transactions by it.
+- (BOOL)isHighFeeRelay {
+    return self.feeFilter >= HIGH_FEE_FILTER;
+}
+
+- (BOOL)isLowFeeRelay {
+    int64_t rate = self.feeFilter;
+    return rate >= 0 && rate < HIGH_FEE_FILTER;
+}
+
+- (BOOL)lacksBloomSupport {
+    return !self.customPeer && self.version >= 70011 && !(self.peerServices & NODE_BLOOM);
+}
+
+- (BOOL)isIdleForReplacement {
+    return [self isIdleForReplacementWithRelayNotification:NO];
+}
+
+- (void)relayStateChanged {
+    if (self.status != BTPeerStatusConnected) return;
+    id<BTPeerDelegate> delegate = self.delegate;
+    if ([delegate respondsToSelector:@selector(peerRelayStateChanged:)]) [delegate peerRelayStateChanged:self];
+}
+
+// Check and arm under the same lock so the last response can't be missed.
+- (BOOL)isIdleForReplacementWithRelayNotification:(BOOL)notify {
+    @synchronized (self) {
+        if (self.status != BTPeerStatusConnected || self.synchronising || self.checkingMainnetHeaders ||
+            self.announcedHeight || _bulkInventory.count || self.pendingBlockData) return NO;
+        NSTimeInterval delay = _relayTxDeadline - NSDate.timeIntervalSinceReferenceDate;
+        if (delay <= 0 || (_pendingRelayTxHashes && !_pendingRelayTxHashes.count)) return YES;
+        if (!notify || _relayIdleCheck) return NO;
+        // A silent peer also becomes replaceable when its request times out.
+        NSObject *check = _relayIdleCheck = [NSObject new];
+        __weak BTPeer *weakPeer = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            BTPeer *peer = weakPeer;
+            if (!peer) return;
+            @synchronized (peer) {
+                if (peer->_relayIdleCheck != check) return;
+                peer->_relayIdleCheck = nil;
+            }
+            [peer relayStateChanged];
+        });
+        return NO;
+    }
+}
+
+- (void)finishRelayRequest:(NSData *)hash {
+    @synchronized (self) {
+        if (![_pendingRelayTxHashes containsObject:hash]) return;
+        [_pendingRelayTxHashes removeObject:hash];
+        if (!_relayIdleCheck || _pendingRelayTxHashes.count) return;
+        _relayIdleCheck = nil;
+    }
+    [self relayStateChanged];
+}
+
 - (void)didConnect {
     if (self.status != BTPeerStatusConnecting || !self.sentVerAck || !self.gotVerAck) return;
+
+    if (self.feeProbe) {
+        if (self.isHighFeeRelay) {
+            [self disconnectPeer];
+            return;
+        }
+        if (self.feeFilter < 0) {
+            // Enable relay after relay=0 without revealing wallet data. Keep the handshake timeout.
+            BTBloomFilter *empty = [[BTBloomFilter alloc] initWithFalsePositiveRate:0.001
+                    forElementCount:1 tweak:0 flags:BLOOM_UPDATE_NONE];
+            [self sendMessage:empty.data type:MSG_FILTERLOAD];
+            return;
+        }
+    }
 
 #if !BITCOIN_TESTNET
     if (!self.checkingMainnetHeaders) {
@@ -540,6 +632,7 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
         // Keep outstanding matches so their trailing tx messages can be discarded.
         [self.currentBlockHashes removeAllObjects];
         [self.requestedBlockHashes removeAllObjects];
+        self.pendingBlockData = NO;
         [self.invBlockHashes removeAllObjects];
         self.synchronising = NO;
         // getheaders replies have no request id. Drain ordinary requests before issuing the probe.
@@ -705,7 +798,7 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
     self.verifiedHeaders = _buildingHeaders;
     _buildingHeaders = nil;
     @synchronized ([BTPeer class]) {
-        if (compareHeaderWork(self.verifiedHeaders, _headerCache.headers) == NSOrderedDescending)
+        if (!self.feeProbe && compareHeaderWork(self.verifiedHeaders, _headerCache.headers) == NSOrderedDescending)
             _headerCache.headers = self.verifiedHeaders;
     }
     if ([self conflictsWithStrongerChain]) {
@@ -886,7 +979,8 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 
 - (void)sendMessage:(NSData *)message type:(NSString *)type {
     if (self.status != BTPeerStatusConnected && ![type isEqual:MSG_VERSION] &&
-        ![type isEqual:MSG_VERACK] && ![type isEqual:MSG_GETHEADERS] && ![type isEqual:MSG_PONG]) return;
+        ![type isEqual:MSG_VERACK] && ![type isEqual:MSG_GETHEADERS] && ![type isEqual:MSG_PONG] &&
+        !(self.feeProbe && self.status == BTPeerStatusConnecting && [type isEqual:MSG_FILTERLOAD])) return;
     if (message.length > MAX_MSG_LENGTH) {
         DDLogWarn(@"%@:%d failed to send %@, length %d is too long", self.host, self.peerPort, type, (int) message.length);
 #if DEBUG
@@ -1054,6 +1148,19 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
         return;
     }
 
+    // Mark requests before sending. An unanswered request must not pin a peer forever.
+    @synchronized (self) {
+        if (self.status != BTPeerStatusConnected) return;
+        if (blockHashes.count) self.pendingBlockData = YES;
+        if (txHashes.count) {
+            NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
+            if (now >= _relayTxDeadline) _pendingRelayTxHashes = [NSMutableSet set];
+            // Bound tracking across multiple inventories. On overflow wait for the timeout.
+            if (_pendingRelayTxHashes.count + txHashes.count > MAX_GETDATA_HASHES) _pendingRelayTxHashes = nil;
+            [_pendingRelayTxHashes addObjectsFromArray:txHashes];
+            _relayTxDeadline = now + PROTOCOL_TIMEOUT;
+        }
+    }
     NSMutableData *msg = [NSMutableData data];
 
     [msg appendVarInt:txHashes.count + blockHashes.count];
@@ -1108,9 +1215,27 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 
 #pragma mark - accept
 
+- (void)acceptFeeFilterMessage:(NSData *)message {
+    if (!self.sentVerAck || self.version < FEEFILTER_VERSION || message.length != sizeof(uint64_t)) return;
+    uint64_t rate = [message UInt64AtOffset:0];
+    if (rate > 2100000000000000ULL) return; // includes negative signed amounts
+
+    BOOL wasHigh = self.isHighFeeRelay;
+    self.feeFilter = (int64_t)rate;
+    if (self.feeProbe) {
+        [self didConnect];
+    } else if (!wasHigh && self.isHighFeeRelay) {
+        [self relayStateChanged];
+    }
+}
+
 - (void)acceptMessage:(NSData *)message type:(NSString *)type {
     CFRunLoopPerformBlock([self.runLoop getCFRunLoop], kCFRunLoopCommonModes, ^{
         if (self.status == BTPeerStatusDisconnected) return;
+        if ([type isEqual:MSG_FEEFILTER]) {
+            [self acceptFeeFilterMessage:message];
+            return;
+        }
         if ([type isEqual:MSG_HEADERS] && _normalHeaderRequests) {
             _normalHeaderRequests--;
             if (self.checkingMainnetHeaders) {
@@ -1123,7 +1248,7 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
             else if (_locatorHeights || _buildingHeaders) [self acceptMainnetHeaders:message];
             return;
         }
-        if (self.status == BTPeerStatusConnecting &&
+        if ((self.status == BTPeerStatusConnecting || self.feeProbe) &&
             ![type isEqual:MSG_VERSION] && ![type isEqual:MSG_VERACK] && ![type isEqual:MSG_PING]) return;
         if (self.checkingMainnetHeaders) self.currentBlock = nil;
         if (self.currentBlock && ![MSG_TX isEqual:type]) { // if we receive a non-tx message, the merkleblock is done
@@ -1173,6 +1298,13 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
     }
 
     _peerServices = [message UInt64AtOffset:4];
+    // Public BIP111 peers must advertise Bloom support. Custom nodes may grant
+    // it individually, and restoring the chain tip only requires headers.
+    if ((!_restoreCompletion && self.lacksBloomSupport) ||
+        (self.feeProbe && self.version < FEEFILTER_VERSION)) {
+        [self disconnectPeer];
+        return;
+    }
     if ((_peerServices & NODE_BLAKE2B) != 0) {
         DDLogWarn(@"%@:%d follows the BLAKE2b chain", self.host, self.peerPort);
         [self disconnectPeer];
@@ -1429,6 +1561,11 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
         return;
     }
 
+    [self processReceivedTransaction:tx];
+    [self finishRelayRequest:tx.txHash];
+}
+
+- (void)processReceivedTransaction:(BTTx *)tx {
     DDLogDebug(@"%@:%u got tx %@", self.host, self.peerPort, [NSString hexWithHash:tx.txHash]);
 
     if ([self.currentTxHashes containsObject:tx.txHash]) {
@@ -1441,6 +1578,7 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 
             self.currentBlock = nil;
             self.currentTxHashes = nil;
+            self.pendingBlockData = self.requestedBlockHashes.count > 0;
 
             if (_status == BTPeerStatusConnected) {
                 if (self.synchronising && [self.syncBlockHashes containsObject:block.blockHash]) {
@@ -1736,6 +1874,7 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
     for (NSUInteger off = l; off < l + count * 36; off += 36) {
         inv_t type = [message UInt32AtOffset:off];
         NSData *hash = [message hashAtOffset:off + sizeof(uint32_t)];
+        if (type == tx || type == witness_tx) [self finishRelayRequest:hash];
         if (type == tx) {
             [self checkDependencyWithNotFoundMsg:hash];
         }
@@ -1799,6 +1938,7 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
     if (self.checkingMainnetHeaders) return;
     [self.currentBlockHashes removeObject:block.blockHash];
     [self.requestedBlockHashes removeObject:block.blockHash];
+    self.pendingBlockData = txHashes.count > 0 || self.requestedBlockHashes.count > 0;
     if ([self.requestedBlockHashes countForObject:block.blockHash] > 0) {
         // block was refetched, drop this one
         DDLogDebug(@"%@:%d dropping refetched block %@", self.host, self.peerPort, [NSString hexWithHash:block.blockHash]);

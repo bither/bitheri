@@ -65,6 +65,9 @@
 
 - (NSData *)peerBloomFilter:(BTPeer *)peer;
 
+@optional
+- (void)peerRelayStateChanged:(BTPeer *)peer;
+
 @end
 
 typedef enum {
@@ -99,6 +102,13 @@ typedef enum {
 @property(nonatomic, assign) NSTimeInterval timestamp; // last seen time (interval since reference date)
 @property(nonatomic, readonly) BOOL relayTxesBeforeFilter;
 @property(nonatomic, readonly) BOOL canRelayTx;
+@property(nonatomic) BOOL customPeer;
+@property(atomic) BOOL feeProbe;
+- (BOOL)isHighFeeRelay;
+- (BOOL)isLowFeeRelay;
+- (BOOL)lacksBloomSupport;
+- (BOOL)isIdleForReplacement;
+- (BOOL)isIdleForReplacementWithRelayNotification:(BOOL)notify;
 @property BOOL synchronising;
 //@property (nonatomic, assign) int16_t misbehavin;
 

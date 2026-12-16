@@ -43,6 +43,7 @@
 
 // peer manager
 
+#define NODE_BLOOM            (1ULL << 2)
 #define NODE_WITNESS          1 << 3
 #define NODE_BITCOIN_CASH     1 << 5
 #define NODE_BLAKE2B          (1ULL << 28)
@@ -82,6 +83,7 @@
 // explanation of message types at: https://en.bitcoin.it/wiki/Protocol_specification
 #define MSG_VERSION     @"version"
 #define MSG_VERACK      @"verack"
+#define MSG_FEEFILTER   @"feefilter"
 #define MSG_ADDR        @"addr"
 #define MSG_INV         @"inv"
 #define MSG_GETDATA     @"getdata"
@@ -113,7 +115,8 @@
 #define MAX_MSG_LENGTH     0x02000000
 #define MAX_GETDATA_HASHES 50000
 #define ENABLED_SERVICES   0     // we don't provide full blocks to remote nodes
-#define PROTOCOL_VERSION   70002
+#define PROTOCOL_VERSION   70013
+#define FEEFILTER_VERSION  70013
 #define MIN_PROTO_VERSION  70001 // peers earlier than this protocol version not supported (SPV mode required)
 
 #define LOCAL_HOST         0x7f000001

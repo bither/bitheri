@@ -516,6 +516,10 @@
     XCTAssertEqual(error.code, ERR_TX_CAN_NOT_CALCULATE_CODE);
     XCTAssertNil([builder buildTxWithOutputs:@[funding] toAddresses:to amounts:@[@5460]
             changeAddress:@"invalid" dynamicFeeBase:1000 isNoPrivKey:YES andError:NULL]);
+    XCTAssertNil([builder buildTxWithOutputs:@[funding] toAddresses:to amounts:@[@99999]
+            changeAddress:nil dynamicFeeBase:1000 isNoPrivKey:NO andError:&error]);
+    XCTAssertEqual(error.code, ERR_TX_INSUFFICIENT_FEE_CODE);
+    error = nil;
     BTTx *sweep = [builder buildTxWithOutputs:@[funding] toAddresses:to amounts:@[@(funding.outValue)]
             changeAddress:nil dynamicFeeBase:1000 isNoPrivKey:NO andError:NULL];
     XCTAssertEqual(sweep.outs.count, 1u);
@@ -549,6 +553,80 @@
         [schema setValue:addressQueue forKey:@"addressQueue"];
         [queue close];
     }
+}
+
+- (void)testSweepsIncludeCostlyInputsAndFixedPaymentsKeepTheirAmount {
+    [self withTestHDAccount:^(SegwitTestAccount *account, FMDatabaseQueue *queue) {
+        NSString *to = @"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+        NSString *from = @"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3";
+        BTAddress *wallet = [BTAddress new];
+        [wallet setValue:from forKey:@"address"];
+        wallet.pubKey = [NSMutableData dataWithLength:33];
+        [queue inDatabase:^(FMDatabase *db) {
+            NSString *script = [NSString base58WithData:wallet.scriptPubKey];
+            for (NSNumber *value in @[@100000, @546]) {
+                NSString *hash = [NSString base58WithData:[value.stringValue dataUsingEncoding:NSUTF8StringEncoding].SHA256_2];
+                XCTAssertTrue(([db executeUpdate:@"insert into txs(tx_hash,block_no) values(?,1)", hash]));
+                XCTAssertTrue(([db executeUpdate:@"insert into outs(tx_hash,out_sn,out_script,out_value,out_status,out_address,hd_account_id) "
+                        "values(?,0,?,?,0,?,1)", hash, script, value, from]));
+            }
+        }];
+        for (NSNumber *hd in @[@YES, @NO]) {
+            BTTx *(^payment)(uint64_t, uint64_t, NSError **) = ^BTTx *(uint64_t amount, uint64_t rate, NSError **error) {
+                if (hd.boolValue) return [account newTxToAddress:to withAmount:amount dynamicFeeBase:rate
+                        andError:error andChangeAddress:from coin:BTC];
+                return [[BTTxBuilder instance] buildTxForAddress:wallet andScriptPubKey:wallet.scriptPubKey
+                        andAmount:@[@(amount)] andAddress:@[to] dynamicFeeBase:rate isNoPrivKey:NO andError:error];
+            };
+            NSError *error = nil;
+            BTTx *sweep = payment(100546, 10000, &error);
+            XCTAssertNil(error);
+            XCTAssertEqual(sweep.ins.count, 2u);
+            XCTAssertEqual([sweep amountSentTo:to], 97126u);
+            XCTAssertEqual(payment(100546, 1000, NULL).ins.count, 2u);
+            BTTx *fixed = payment(50000, 10000, &error);
+            XCTAssertNil(error);
+            XCTAssertEqual(fixed.ins.count, 1u);
+            XCTAssertEqual([fixed amountSentTo:to], 50000u);
+            for (NSNumber *amount in @[@99000, @100000, @100200]) {
+                error = nil;
+                XCTAssertNil(payment(amount.unsignedLongLongValue, 10000, &error));
+                XCTAssertEqual(error.code, ERR_TX_INSUFFICIENT_FEE_CODE);
+            }
+            // A single input could pay this fee, but a sweep must spend both.
+            error = nil;
+            XCTAssertNil(payment(100546, 400000, &error));
+            XCTAssertEqual(error.code, ERR_TX_INSUFFICIENT_FEE_CODE);
+            XCTAssertNil(payment(100546, 293000, &error));
+            XCTAssertEqual(error.code, ERR_TX_DUST_OUT_CODE);
+            XCTAssertNil(payment(100547, 10000, &error));
+            XCTAssertEqual(error.code, ERR_TX_NOT_ENOUGH_MONEY_CODE);
+        }
+    }];
+}
+
+- (void)testFixedPaymentsKeepMinimumInputsAtHighFeeRates {
+    BTTx *prev = [BTTx new];
+    [prev addOutputAddress:@"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3" amount:100000];
+    [prev addOutputAddress:@"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3" amount:546];
+    [prev addOutputAddress:@"3JvL6Ymt8MVWiCNHC7oWU6nLeHNJKLZGLN" amount:546];
+    NSData *hash = prev.toData.SHA256_2;
+    for (BTOut *out in prev.outs) out.txHash = hash;
+    // Give both 546-sat inputs priority over the larger output.
+    BTOut *large = prev.outs.firstObject;
+    large.coinDepth = (BTBlockChain.instance.lastBlock.blockNo + 1ULL) * large.outValue;
+    NSString *to = @"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+    for (NSNumber *rate in @[@5000, @6000]) {
+        BTTx *tx = [[BTTxBuilder instance] buildTxWithOutputs:prev.outs toAddresses:@[to] amounts:@[@50000]
+                changeAddress:large.outAddress dynamicFeeBase:rate.unsignedLongLongValue isNoPrivKey:YES andError:NULL];
+        XCTAssertEqual(tx.ins.count, 3u);
+        XCTAssertEqual([tx amountSentTo:to], 50000u);
+        XCTAssertEqual([tx amountSentTo:large.outAddress], rate.intValue == 5000 ? 48752u : 48284u);
+    }
+    BTTx *sweep = [[BTTxBuilder instance] buildTxWithOutputs:prev.outs toAddresses:@[to] amounts:@[@101092]
+            changeAddress:nil dynamicFeeBase:5000 isNoPrivKey:YES andError:NULL];
+    XCTAssertEqual(sweep.ins.count, 3u);
+    XCTAssertEqual([sweep amountSentTo:to], 98922u);
 }
 
 - (void)testHDPaymentsKeepNonBitcoinLimitsAndTheRequestedRate {

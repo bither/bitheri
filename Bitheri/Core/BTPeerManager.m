@@ -79,7 +79,8 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 @property(nonatomic, strong) BTPeer *feeProbe;
 @property(nonatomic, strong) NSEnumerator<BTPeer *> *feeCandidates;
 @property(nonatomic, strong) NSMutableDictionary *txRelays;
-@property(nonatomic, strong) NSMutableDictionary *publishedTx, *publishedCallback;
+@property(nonatomic, strong) NSMutableDictionary<NSData *, BTTx *> *publishedTx;
+@property(nonatomic, strong) NSMutableDictionary<NSData *, NSHashTable<BTPeer *> *> *publishTimeouts;
 @property(nonatomic, strong) NSOperationQueue *q;
 @property(atomic, weak) BTBlock *restoringTip;
 @property(nonatomic) uint32_t suggestedHeight, reportingPeer;
@@ -127,7 +128,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
     }
     _txRelays = [NSMutableDictionary dictionary];
     _publishedTx = [NSMutableDictionary dictionary];
-    _publishedCallback = [NSMutableDictionary dictionary];
+    _publishTimeouts = [NSMutableDictionary dictionary];
     _blockChain = [BTBlockChain instance];
     _running = NO;
     _connected = NO;
@@ -784,6 +785,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
             self.feeSearch = nil;
             self.feeCandidates = nil;
             self.syncTimeoutGeneration++;
+            [self.publishTimeouts removeAllObjects];
             self.suggestedHeight = 0;
             self.lastHeightCheck = 0;
             NSSet *set = self.connectedPeers;
@@ -855,7 +857,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
     self.bloomFilter = nil;
     for (BTPeer *peer in self.connectedPeers) {
         [peer sendFilterLoadMessage:[self peerBloomFilter:peer]];
-        for (BTTx *tx in self.publishedTx.allValues) {
+        for (BTTx *tx in [self publishedTransactions]) {
             if (tx.source > 0 && tx.source <= MAX_PEERS_COUNT) {
                 [peer sendInvMessageWithTxHash:tx.txHash];
             }
@@ -881,6 +883,19 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 
 #pragma mark - publish tx;
 
+// Publication and getdata can originate outside the serial peer queue.
+- (NSArray<BTTx *> *)publishedTransactions {
+    @synchronized (self.publishedTx) {
+        return self.publishedTx.allValues;
+    }
+}
+
+- (BTTx *)publishedTransactionForHash:(NSData *)txHash {
+    @synchronized (self.publishedTx) {
+        return self.publishedTx[txHash];
+    }
+}
+
 - (void)publishTransaction:(BTTx *)transaction completion:(void (^)(NSError *error))completion {
     BOOL signedTransaction = [transaction isSigned];
     if (!signedTransaction || transaction.txHash.length != 32) {
@@ -901,35 +916,56 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
         }
         return;
     }
-    self.publishedTx[transaction.txHash] = transaction;
+    @synchronized (self.publishedTx) {
+        self.publishedTx[transaction.txHash] = transaction;
+    }
 
     if (completion) {
         completion(nil);
     }
 
-//    _bloomFilter = nil;
-//    for (BTPeer *p in [NSSet setWithSet:self.connectedPeers]) {
-//        [p sendFilterLoadMessage:self.bloomFilter.data];
-//    }
-
-//    if (! self.connected) {
-//        if (completion) {
-//            completion([NSError errorWithDomain:@"bitheri" code:-1009
-//                        userInfo:@{NSLocalizedDescriptionKey:@"not connected to the bitcoin network"}]);
-//        }
-//        return;
-//    }
-
-    // if (completion) self.publishedCallback[transaction.txHash] = completion;
-    
     [self.q addOperationWithBlock:^{
-        [self performSelector:@selector(txTimeout:) withObject:transaction.txHash afterDelay:PROTOCOL_TIMEOUT];
-        
-        NSSet *peers = self.connectedPeers;
-        for (BTPeer *p in peers) {
-            [p sendInvMessageWithTxHash:transaction.txHash];
-        }
+        [self announceTransaction:transaction];
     }];
+}
+
+// The participant table also identifies this particular announcement of the transaction.
+// Only the peer queue owns it, and an old timeout must not keep sockets alive.
+- (void)announceTransaction:(BTTx *)transaction {
+    NSData *hash = [transaction.txHash copy];
+    if (!self.running || self.disconnectingPeers || [self publishedTransactionForHash:hash] != transaction) return;
+    [self.publishTimeouts removeObjectForKey:hash];
+    NSHashTable<BTPeer *> *participants = [NSHashTable hashTableWithOptions:
+            NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
+    for (BTPeer *peer in self.connectedPeers) {
+        if (peer.status != BTPeerStatusConnected) continue;
+        [participants addObject:peer];
+        [peer sendInvMessageWithTxHash:hash];
+    }
+    if (!participants.count) return;
+    self.publishTimeouts[hash] = participants;
+    __weak BTPeerManager *weakSelf = self;
+    __weak NSHashTable *weakParticipants = participants;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(PROTOCOL_TIMEOUT * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        BTPeerManager *manager = weakSelf;
+        NSHashTable *attempt = weakParticipants;
+        if (!attempt) return;
+        [manager.q addOperationWithBlock:^{
+            [manager expireAnnouncement:hash participants:attempt];
+        }];
+    });
+}
+
+- (void)expireAnnouncement:(NSData *)hash participants:(NSHashTable<BTPeer *> *)participants {
+    if (self.publishTimeouts[hash] != participants) return;
+    [self.publishTimeouts removeObjectForKey:hash];
+    if (!self.running || self.disconnectingPeers || ![self publishedTransactionForHash:hash]) return;
+    NSSet *current = self.connectedPeers;
+    for (BTPeer *peer in participants) {
+        // BTPeer equality compares addresses. A new connection can have the same address.
+        if ([current member:peer] == peer && peer.status == BTPeerStatusConnected) [peer disconnectPeer];
+    }
 }
 
 // transaction is considered verified when all peers have relayed it
@@ -945,25 +981,22 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
             [address setBlockHeight:height forTxHashes:txHashes];
         }
 
-        // remove confirmed tx from publish list and relay counts
-        [self.publishedTx removeObjectsForKeys:txHashes];
-        [self.publishedCallback removeObjectsForKeys:txHashes];
-        [self.txRelays removeObjectsForKeys:txHashes];
+        [self removeConfirmedTransactions:txHashes];
     }
 }
 
-- (void)txTimeout:(NSData *)txHash {
-    void (^callback)(NSError *error) = self.publishedCallback[txHash];
-
-//    [self.publishedTx removeObjectForKey:txHash];
-    [self.publishedCallback removeObjectForKey:txHash];
-    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(txTimeout:) object:txHash];
-    for (BTPeer *peer in self.connectedPeers) {
-        [peer disconnectPeer];
+- (void)removeConfirmedTransactions:(NSArray<NSData *> *)txHashes {
+    if (!txHashes.count) return;
+    [self.publishTimeouts removeObjectsForKeys:txHashes];
+    @synchronized (self.publishedTx) {
+        [self.publishedTx removeObjectsForKeys:txHashes];
     }
-    if (callback) {
-        callback([NSError errorWithDomain:@"bitheri" code:ERR_PEER_TIMEOUT_CODE
-                                 userInfo:@{NSLocalizedDescriptionKey : @"transaction canceled, network timeout"}]);
+    [self.txRelays removeObjectsForKeys:txHashes];
+}
+
+- (void)removeConfirmedTransactionsInBlocks:(NSArray<BTBlock *> *)blocks {
+    for (BTBlock *block in blocks) {
+        if (block.totalTransactions) [self removeConfirmedTransactions:block.txHashes];
     }
 }
 
@@ -1165,7 +1198,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
         }
         if (caughtUp || (self.downloadPeer == dPeer && dPeer.synchronising)) {
             if (caughtUp) {
-                for (BTTx *tx in self.publishedTx.allValues) {
+                for (BTTx *tx in [self publishedTransactions]) {
                     if (tx.source > 0 && tx.source <= MAX_PEERS_COUNT) [peer sendInvMessageWithTxHash:tx.txHash];
                 }
                 [peer sendMemPoolMessage];
@@ -1378,8 +1411,8 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 
     if (isRel) {
         BOOL isAlreadyInDb = [[BTTxProvider instance] isExist:transaction.txHash];
-        if (self.publishedTx[transaction.txHash] == nil) {
-            self.publishedTx[transaction.txHash] = transaction;
+        @synchronized (self.publishedTx) {
+            if (!self.publishedTx[transaction.txHash]) self.publishedTx[transaction.txHash] = transaction;
         }
 
         // keep track of how many peers relay a tx, this indicates how likely it is to be confirmed in future blocks
@@ -1644,6 +1677,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
         if (relayedCnt > 0) {
             if (![self.blockChain.lastBlock.blockHash isEqual:oldTip]) self.lastSyncProgress = [NSDate timeIntervalSinceReferenceDate];
             [peer recordAcceptedBlocks:blocks atHeight:self.lastBlockHeight];
+            [self removeConfirmedTransactionsInBlocks:blocks];
             [peer saveVerifiedBlock:self.blockChain.lastBlock];
             DDLogDebug(@"%@:%d relayed block at height %d, false positive rate: %f", peer.host, peer.peerPort, self.lastBlockHeight, self.filterFpRate);
             [self sendSyncProgressNotification];
@@ -1683,13 +1717,15 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 - (BTTx *)peer:(BTPeer *)peer requestedTransaction:(NSData *)txHash {
     if (!self.running)
         return nil;
-    BTTx *tx = self.publishedTx[txHash];
-    void (^callback)(NSError *error) = self.publishedCallback[txHash];
+    BTTx *tx = [self publishedTransactionForHash:txHash];
 
     if (tx) {
         // refresh bloom filter
         _bloomFilter = nil;
         [self.q addOperationWithBlock:^{
+            if (!self.running || self.disconnectingPeers || [self.connectedPeers member:peer] != peer ||
+                    [self publishedTransactionForHash:txHash] != tx) return;
+            if ([self.publishTimeouts[txHash] containsObject:peer]) [self.publishTimeouts removeObjectForKey:txHash];
             if (!self.txRelays[txHash]) {
                 self.txRelays[txHash] = [NSMutableSet set];
             }
@@ -1699,12 +1735,6 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
                 [tx sawByPeer];
             }
 
-            [self.publishedCallback removeObjectForKey:txHash];
-
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(txTimeout:) object:txHash];
-                if (callback) callback(nil);
-            });
         }];
     }
     return tx;

@@ -483,11 +483,14 @@
 - (NSArray *)getUnspendOutByHDAccount:(int)hdAccountId; {
     __block NSMutableArray *result = [NSMutableArray new];
     [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
-        NSString *unspendOutSql = @"select a.* from outs a,txs b where a.tx_hash=b.tx_hash "
+        NSString *unspendOutSql = @"select a.*, (b.block_no is null and ifnull(b.source,0)=0) as pending_receipt "
+                "from outs a,txs b where a.tx_hash=b.tx_hash "
                 " and (a.out_status=? or a.out_status=?) and a.hd_account_id=?";
         FMResultSet *rs = [db executeQuery:unspendOutSql, @(unspent), @(reloadUnspent), @(hdAccountId)];
         while ([rs next]) {
-            [result addObject:[BTTxHelper formatOut:rs]];
+            BTOut *out = [BTTxHelper formatOut:rs];
+            out.pendingReceipt = [rs boolForColumn:@"pending_receipt"];
+            [result addObject:out];
         }
         [rs close];
     }];
@@ -852,7 +855,7 @@
     }
     columnIndex = [rs columnIndexForName:PUB];
     if (columnIndex >= 0) {
-        address.pub = [[rs stringForColumnIndex:columnIndex] base58ToData];
+        address.pub = [[rs stringForColumnIndex:columnIndex] strictBase58ToData];
     }
     columnIndex = [rs columnIndexForName:HD_ACCOUNT_ADDRESS];
     if (columnIndex >= 0) {

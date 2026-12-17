@@ -1132,7 +1132,8 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
     NSMutableData *msg = [NSMutableData data];
 
     [msg appendVarInt:1];
-    [msg appendUInt32:[self isWitnessSupported] ? witness_tx : tx];
+    // BIP 144 reserves the witness flag for getdata. Announce the ordinary txid.
+    [msg appendUInt32:tx];
     [msg appendData:txHash];
     [self sendMessage:msg type:MSG_INV];
     @synchronized (self.knownTxHashes) {
@@ -1839,6 +1840,7 @@ static NSComparisonResult compareHeaderWork(NSData *left, NSData *right) {
 
         switch (type) {
             case tx:
+            case witness_tx:
                 transaction = [self.delegate peer:self requestedTransaction:hash];
 
                 if (transaction) {

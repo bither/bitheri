@@ -35,6 +35,8 @@ typedef enum {
 @property(nonatomic, copy) NSString *outAddress;
 
 @property uint64_t coinDepth;
+// HD coin selection loads outputs without their parent transactions.
+@property BOOL pendingReceipt;
 
 @property(nonatomic, weak) BTTx *tx;
 

@@ -167,6 +167,18 @@ CFAllocatorRef SecureAllocator() {
     return false;
 }
 
+// Stored HD keys must consume the entire field, including any trailing characters.
+- (NSData *)strictBase58ToData {
+    static NSCharacterSet *invalidCharacters;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *alphabet = [NSString stringWithUTF8String:base58chars];
+        invalidCharacters = [NSCharacterSet characterSetWithCharactersInString:alphabet].invertedSet;
+    });
+    if ([self rangeOfCharacterFromSet:invalidCharacters].location != NSNotFound) return nil;
+    return [self base58ToData];
+}
+
 - (NSData *)base58ToData {
     NSMutableData *d = [NSMutableData secureDataWithCapacity:self.length * 138 / 100 + 1];
     unsigned int b;

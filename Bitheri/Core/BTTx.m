@@ -738,7 +738,8 @@
     
     
     if ((sigHashType & 0x1f) == 2) {
-        outputScripts = [NSMutableArray new];
+        [outputScripts removeAllObjects];
+        [outputAmounts removeAllObjects];
         for (NSUInteger i = 0; i < inputHashes.count; i++) {
             if (i != inputIndex) {
                 inputSequences[i] = @0;

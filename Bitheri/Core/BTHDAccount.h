@@ -121,6 +121,8 @@
 
 - (BOOL)hasCompleteSegwitAddresses;
 
+- (BOOL)isLegacyMonitoredAccount;
+
 - (NSData *)getExternalPub:(PathType)pathType;
 
 - (NSData *)getInternalPub:(PathType)pathType;

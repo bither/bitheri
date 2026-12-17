@@ -89,6 +89,8 @@ CFAllocatorRef SecureAllocator();
 
 - (NSData *)base58ToData;
 
+- (NSData *)strictBase58ToData;
+
 - (NSString *)hexToBase58;
 
 - (NSString *)base58ToHex;

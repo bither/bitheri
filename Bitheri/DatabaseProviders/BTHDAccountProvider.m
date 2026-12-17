@@ -148,7 +148,7 @@
         NSString *sql = @"select external_pub from hd_account where hd_account_id=? ";
         FMResultSet *rs = [db executeQuery:sql, @(hdAccountId)];
         if ([rs next]) {
-            result = [[rs stringForColumnIndex:0] base58ToData];
+            result = [[rs stringForColumnIndex:0] strictBase58ToData];
         }
         [rs close];
     }];
@@ -161,7 +161,7 @@
         NSString *sql = @"select internal_pub from hd_account where hd_account_id=? ";
         FMResultSet *rs = [db executeQuery:sql, @(hdAccountId)];
         if ([rs next]) {
-            result = [[rs stringForColumnIndex:0] base58ToData];
+            result = [[rs stringForColumnIndex:0] strictBase58ToData];
         }
         [rs close];
     }];
@@ -174,7 +174,7 @@
         NSString *sql = @"select segwit_external_pub from hd_account_segwit_pub where hd_account_id=? ";
         FMResultSet *rs = [db executeQuery:sql, @(hdAccountId)];
         if ([rs next]) {
-            result = [[rs stringForColumnIndex:0] base58ToData];
+            result = [[rs stringForColumnIndex:0] strictBase58ToData];
         }
         [rs close];
     }];
@@ -187,7 +187,7 @@
         NSString *sql = @"select segwit_internal_pub from hd_account_segwit_pub where hd_account_id=? ";
         FMResultSet *rs = [db executeQuery:sql, @(hdAccountId)];
         if ([rs next]) {
-            result = [[rs stringForColumnIndex:0] base58ToData];
+            result = [[rs stringForColumnIndex:0] strictBase58ToData];
         }
         [rs close];
     }];

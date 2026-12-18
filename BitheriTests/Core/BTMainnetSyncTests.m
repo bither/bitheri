@@ -19,10 +19,25 @@
 #import "NSData+Hash.h"
 #import "FMDatabaseAdditions.h"
 
+@interface StalledPeerOutput : NSOutputStream
+@property(nonatomic) NSInteger result;
+@property(nonatomic) NSUInteger attempts;
+@end
+
+@implementation StalledPeerOutput
+- (BOOL)hasSpaceAvailable { return self.attempts < 3; }
+- (NSError *)streamError { return [NSError errorWithDomain:NSPOSIXErrorDomain code:32 userInfo:nil]; }
+- (NSInteger)write:(const uint8_t *)buffer maxLength:(NSUInteger)len {
+    self.attempts++;
+    return MIN(self.result, (NSInteger)len);
+}
+@end
+
 @interface BTPeer (MainnetTests)
+@property(atomic, strong) NSArray<NSData *> *verifiedHeaders;
 @property(atomic, readonly) int64_t feeFilter;
 - (NSData *)resumeRecordForBlock:(BTBlock *)block;
-+ (NSData *)restoreHeaders:(NSData *)record provider:(BTBlockProvider *)provider;
++ (NSArray<NSData *> *)restoreHeaders:(NSData *)record provider:(BTBlockProvider *)provider;
 - (BTBlock *)localChainTip;
 - (void)disconnectWithError:(NSError *)error;
 - (void)acceptVersionMessage:(NSData *)message;
@@ -33,18 +48,49 @@
 - (void)acceptNotFoundMessage:(NSData *)message;
 - (void)finishHandshake;
 - (void)acceptMessage:(NSData *)message type:(NSString *)type;
+- (BOOL)appendMainnetHeader:(BTBlock *)header;
 - (void)acceptMainnetHeaders:(NSData *)message;
 - (void)acceptHistoricalHeaders:(NSData *)message throughHeight:(uint32_t)height hash:(NSData *)hash;
 - (void)acceptTxMessage:(NSData *)message;
 - (void)sendHeadersRequest:(NSArray *)locators stop:(NSData *)hashStop;
 @end
 
+// Long, hash-linked fixtures exercise real difficulty transitions and work
+// accumulation. Only the proof-of-work check is replaced for synthetic blocks.
+@interface SyntheticSyncHeader : BTBlock
+@property(nonatomic) BOOL checked;
+@end
+
+@implementation SyntheticSyncHeader
+- (BOOL)isValid {
+    self.checked = YES;
+    return YES;
+}
+@end
+
+static SyntheticSyncHeader *syncHeader(uint32_t index, NSData *parent, uint32_t nonce) {
+    // Make the first-to-last time span of each period exactly TARGET_TIMESPAN.
+    uint32_t interval = BLOCK_DIFFICULTY_INTERVAL;
+    uint32_t time = 1000000000 + (index / interval) * (TARGET_TIMESPAN + 600)
+            + (uint64_t)(index % interval) * TARGET_TIMESPAN / (interval - 1);
+    NSMutableData *wire = [NSMutableData data];
+    [wire appendUInt32:1];
+    [wire appendData:parent ?: [NSMutableData dataWithLength:32]];
+    [wire increaseLengthBy:32];
+    [wire appendUInt32:time];
+    [wire appendUInt32:0x1701f0a3];
+    [wire appendUInt32:nonce];
+    SyntheticSyncHeader *header = [SyntheticSyncHeader blockWithMessage:wire];
+    header.isMain = YES;
+    return header;
+}
+
 @interface BTPeerManager (MainnetTests)
 - (void)announceTransaction:(BTTx *)transaction;
 - (void)expireAnnouncement:(NSData *)hash participants:(NSHashTable<BTPeer *> *)participants;
 - (void)removeConfirmedTransactionsInBlocks:(NSArray<BTBlock *> *)blocks;
 - (void)setBlockHeight:(uint)height forTxHashes:(NSArray *)txHashes;
-- (NSArray *)bestPeersWithMaxPeerCount:(int)maxPeerCount;
+- (NSArray *)localPeersWithMaxPeerCount:(int)maxPeerCount;
 - (void)tryNextFeePeer;
 - (NSArray *)feeProbeBatchFrom:(NSArray *)peers;
 - (BTPeer *)feeStandby;
@@ -170,6 +216,7 @@
 
 @interface HeaderBatchChain : BTBlockChain
 @property(strong) NSMutableDictionary *stored;
+@property(copy) void (^duringSave)(void);
 @end
 
 @implementation HeaderBatchChain
@@ -182,6 +229,7 @@
     return YES;
 }
 - (BOOL)saveMainChainBlocks:(NSArray *)blocks addingFromIndex:(NSUInteger)index {
+    if (self.duringSave) self.duringSave();
     for (NSUInteger i = index; i < blocks.count; i++) {
         BTBlock *block = blocks[i];
         self.stored[block.blockHash] = block;
@@ -216,6 +264,8 @@
 @property NSUInteger searches;
 @property(strong) XCTestExpectation *retry;
 @property(strong) NSMutableArray *pendingLimits;
+@property(strong) NSMutableArray *pendingDNS;
+@property(copy) NSArray *localPeers;
 @property int peerLimit;
 @property BOOL backgroundDuringLookup;
 @end
@@ -236,8 +286,13 @@
     if (self.pendingLimits) [self.pendingLimits addObject:[completion copy]];
     else completion(self.peerLimit ?: 2);
 }
-- (NSArray *)bestPeersWithMaxPeerCount:(int)count {
-    if (self.ordinarySeeds) return [super bestPeersWithMaxPeerCount:count];
+- (void)resolvePeersWithBloom:(BOOL)bloom completion:(void (^)(NSArray *))completion {
+    if (self.pendingDNS) [self.pendingDNS addObject:[completion copy]];
+    else completion([self peersFromDNSWithBloom:bloom]);
+}
+- (NSArray *)localPeersWithMaxPeerCount:(int)count {
+    if (self.localPeers) return self.localPeers;
+    if (self.ordinarySeeds) return [super localPeersWithMaxPeerCount:count];
     if (++self.searches == 2) [self.retry fulfill];
     return @[];
 }
@@ -326,6 +381,26 @@
             XCTAssertTrue(tx.hasDustOut);
         }
     }
+}
+
+- (void)testOutputWaitsForNextEventAndClosesOnWriteError {
+    BTPeer *peer = [BTPeer new];
+    [peer setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    StalledPeerOutput *stream = [StalledPeerOutput new];
+    NSMutableData *queued = [NSMutableData dataWithLength:12];
+    [peer setValue:stream forKey:@"outputStream"];
+    [peer setValue:queued forKey:@"outputBuffer"];
+    [peer stream:stream handleEvent:NSStreamEventHasSpaceAvailable];
+    XCTAssertEqual(stream.attempts, 1u);
+    XCTAssertEqual(queued.length, 12u);
+    XCTAssertEqual(peer.status, BTPeerStatusConnected);
+    stream.result = 12;
+    [peer stream:stream handleEvent:NSStreamEventHasSpaceAvailable];
+    XCTAssertEqual(queued.length, 0u);
+    queued.length = 5;
+    stream.result = -1;
+    [peer stream:stream handleEvent:NSStreamEventHasSpaceAvailable];
+    XCTAssertEqual(peer.status, BTPeerStatusDisconnected);
 }
 
 - (void)testSplitPaymentsDistinguishFeeShortfallFromMissingInputs {
@@ -1612,6 +1687,33 @@
     XCTAssertFalse(manager.running);
 }
 
+- (void)testRestartSuppressesOnlyThePreviousDiscoveryFailure {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    XCTestExpectation *done = [self expectationWithDescription:@"queued failures delivered"];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __block NSUInteger failures = 0;
+        id observer = [NSNotificationCenter.defaultCenter addObserverForName:BTPeerManagerSyncFailedNotification
+                object:nil queue:nil usingBlock:^(NSNotification *note) { failures++; }];
+        // Keep both failure notifications queued until the second discovery has completed.
+        [manager start];
+        [queue waitUntilAllOperationsAreFinished];
+        XCTAssertNotNil([manager valueForKey:@"reconnectRetry"]);
+        [manager stop];
+        [manager start];
+        [queue waitUntilAllOperationsAreFinished];
+        XCTAssertEqual(manager.searches, 2u);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSNotificationCenter.defaultCenter removeObserver:observer];
+            XCTAssertEqual(failures, 1u);
+            [manager stop];
+            [queue waitUntilAllOperationsAreFinished];
+            [done fulfill];
+        });
+    });
+    [self waitForExpectationsWithTimeout:3 handler:nil];
+}
+
 - (void)testForegroundRetryAfterFailureLimitAndLastNonDownloadPeerDisconnect {
     DiscoveryTestManager *manager = [DiscoveryTestManager new];
     NSOperationQueue *queue = [manager valueForKey:@"q"];
@@ -1790,20 +1892,346 @@ static const uint32_t fixtureHeight = 977760;
     }
 }
 
-- (DiscoveryTestManager *)feeManager {
-    DiscoveryTestManager *manager = [DiscoveryTestManager new];
-    // A successful probe persists its address. Never reuse peers from another test or a simulator wallet.
+- (void)isolatePeerCache {
+    // Never reuse peers from another test or a simulator wallet.
     BTDatabaseManager *schema = BTDatabaseManager.instance;
     FMDatabaseQueue *original = schema.getTxDbQueue;
     FMDatabaseQueue *isolated = [FMDatabaseQueue databaseQueueWithPath:@":memory:"];
     [isolated inDatabase:^(FMDatabase *db) {
-        XCTAssertTrue([db executeUpdate:[schema valueForKey:@"peersSql"]]);
+        for (NSString *table in @[@"peersSql", @"blocksSql", @"hdAccountAddressSql"]) {
+            XCTAssertTrue([db executeUpdate:[schema valueForKey:table]]);
+        }
     }];
     [schema setValue:isolated forKey:@"txQueue"];
     [self addTeardownBlock:^{
         [schema setValue:original forKey:@"txQueue"];
         [isolated close];
     }];
+}
+
+- (void)testStopPreservesCachedPeersAndReleasesSession {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    manager.running = manager.synchronizing = YES;
+    BTPeer *active = [[BTPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:1];
+    BTPeer *pending = [[BTPeer alloc] initWithAddress:2 port:8333 timestamp:0 services:1];
+    BTPeer *idle = [[BTPeer alloc] initWithAddress:3 port:8333 timestamp:0 services:1];
+    [BTPeerProvider.instance addPeers:@[active, pending, idle]];
+    [active connectSucceed];
+    [active setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    [pending setValue:@(BTPeerStatusConnecting) forKey:@"status"];
+    active.delegate = pending.delegate = manager;
+    [[manager valueForKey:@"mutableConnectedPeers"] addObjectsFromArray:@[active, pending]];
+    manager.downloadPeer = active;
+    [manager setValue:pending forKey:@"refreshingStandby"];
+    NSMutableDictionary *relays = [manager valueForKey:@"txRelays"];
+    relays[@"01".hexToData] = [NSMutableSet setWithObject:active];
+
+    [manager stop];
+    [manager peer:active disconnectedWithError:nil];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.connectedPeers.count, 0u);
+    XCTAssertEqual(active.status, BTPeerStatusDisconnected);
+    XCTAssertEqual(pending.status, BTPeerStatusDisconnected);
+    XCTAssertNil(manager.downloadPeer);
+    XCTAssertNil([manager valueForKey:@"refreshingStandby"]);
+    XCTAssertFalse(manager.synchronizing);
+    XCTAssertEqual(relays.count, 0u);
+    NSArray *cached = [BTPeerProvider.instance getAllPeers];
+    XCTAssertEqual(cached.count, 3u);
+    for (BTPeer *peer in cached) XCTAssertEqual(peer.peerConnectedCnt, peer.peerAddress == 1 ? 1 : 0);
+
+    [manager clearPeers];
+    XCTAssertEqual([BTPeerProvider.instance getAllPeers].count, 0u);
+}
+
+- (void)testImmediateRestartIgnoresOldClosesButEvictsFailedReplacement {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    manager.running = YES;
+    manager.pendingLimits = [NSMutableArray array]; // Keep discovery offline while we install the replacement.
+    BTPeer *old = [[BTPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:1];
+    [BTPeerProvider.instance addPeers:@[old]];
+    [old connectSucceed];
+    old.delegate = manager;
+    [old setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObject:old];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    queue.suspended = YES;
+    @try {
+        [manager peer:old disconnectedWithError:nil]; // Queued before stop, processed after start.
+        [manager stop];
+        [manager start];
+    } @finally {
+        queue.suspended = NO;
+        [queue waitUntilAllOperationsAreFinished];
+    }
+    [manager peer:old disconnectedWithError:nil]; // Socket close before discovery finishes.
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertTrue(manager.running);
+    XCTAssertEqual(manager.pendingLimits.count, 1u);
+    manager.pendingLimits = nil;
+    XCTAssertEqual(manager.connectedPeers.count, 0u);
+    XCTAssertEqual([[manager valueForKey:@"abandonPeers"] count], 0u);
+    NSArray<BTPeer *> *cached = [BTPeerProvider.instance getAllPeers];
+    XCTAssertEqual(cached.count, 1u);
+    BTPeer *fresh = cached.firstObject;
+    if (!fresh) return;
+    XCTAssertEqual(fresh.peerConnectedCnt, 1);
+    fresh.delegate = manager;
+    [fresh setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObject:fresh];
+    manager.downloadPeer = fresh;
+    [manager peer:old disconnectedWithError:[NSError errorWithDomain:NSPOSIXErrorDomain code:1 userInfo:nil]];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.connectedPeers.anyObject, fresh);
+    XCTAssertEqual(manager.downloadPeer, fresh);
+    XCTAssertEqual([BTPeerProvider.instance getAllPeers].count, 1u);
+
+    [fresh disconnectPeer];
+    [manager peer:fresh disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual([BTPeerProvider.instance getAllPeers].count, 0u);
+    XCTAssertNil(manager.downloadPeer);
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testRestartKeepsPrunedLocalCloseButEvictsConfirmedFailure {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    manager.running = YES;
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    BTPeer *old = [[BTPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:1];
+    BTPeer *failed = [[BTPeer alloc] initWithAddress:2 port:8333 timestamp:0 services:1];
+    [BTPeerProvider.instance addPeers:@[old, failed]];
+    for (BTPeer *peer in @[old, failed]) {
+        peer.delegate = manager;
+        [peer setValue:@(BTPeerStatusConnected) forKey:@"status"];
+        [[manager valueForKey:@"mutableConnectedPeers"] addObject:peer];
+    }
+    [old connectSucceed];
+    [old disconnectPeer];
+    [failed disconnectForFailure];
+    [manager start]; // Discovery prunes the local close before either callback runs.
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects(manager.connectedPeers, [NSSet setWithObject:failed]);
+
+    manager.pendingLimits = [NSMutableArray array]; // Delay selection of a replacement.
+    [manager stop];
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    [manager peer:old disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects(BTPeerProvider.instance.getAllPeers, (@[old]));
+    manager.pendingLimits = nil;
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testLiveSessionStillEvictsTimeoutsAndProtocolFailures {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    manager.running = YES;
+    manager.pendingLimits = [NSMutableArray array];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    BTPeer *timedOut = [[BTPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:1];
+    BTPeer *invalid = [[BTPeer alloc] initWithAddress:2 port:8333 timestamp:0 services:1];
+    [BTPeerProvider.instance addPeers:@[timedOut, invalid]];
+    timedOut.delegate = invalid.delegate = manager;
+    // Discovery can prune a disconnected socket before its failure callback runs.
+    [[manager valueForKey:@"mutableConnectedPeers"] addObject:invalid];
+    [manager peer:timedOut disconnectedWithError:[NSError errorWithDomain:@"bitheri" code:ERR_PEER_TIMEOUT_CODE userInfo:nil]];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects([BTPeerProvider.instance getAllPeers], (@[invalid]));
+    [manager peer:invalid disconnectedWithError:[NSError errorWithDomain:@"bitheri" code:ERR_PEER_DISCONNECT_CODE userInfo:nil]];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.connectedPeers.count, 0u);
+    XCTAssertEqual([BTPeerProvider.instance getAllPeers].count, 0u);
+    XCTAssertEqualObjects([manager valueForKey:@"connectFailure"], @1);
+    manager.pendingLimits = nil;
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testRestartDropsRejectedProofBeforeDiscoveryEvenWhenCloseIsQueued {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    manager.running = YES;
+    manager.pendingLimits = [NSMutableArray array];
+    HeaderTestPeer *bad = [self startPeerAtHeight:fixtureHeight + 2];
+    BTPeer *good = [[BTPeer alloc] initWithAddress:2 port:8333 timestamp:0 services:1];
+    [BTPeerProvider.instance addPeers:@[bad, good]];
+    [good connectSucceed];
+    bad.delegate = good.delegate = manager;
+    [good setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObjectsFromArray:@[bad, good]];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    queue.suspended = YES;
+    @try {
+        NSMutableData *invalid = [self.headers[1] mutableCopy];
+        ((uint8_t *)invalid.mutableBytes)[79] ^= 1;
+        XCTAssertFalse([BTBlock blockWithMessage:invalid].valid);
+        [bad acceptMainnetHeaders:[self wireHeaders:@[self.headers[0], invalid]]];
+        XCTAssertTrue(bad.closed);
+        XCTAssertNil(bad.verifiedTipHash);
+        [manager peer:bad disconnectedWithError:nil];
+        [manager stop];
+        [manager start];
+    } @finally {
+        queue.suspended = NO;
+        [queue waitUntilAllOperationsAreFinished];
+    }
+    XCTAssertEqual(manager.pendingLimits.count, 1u);
+    manager.pendingLimits = nil;
+    NSArray<BTPeer *> *cached = [BTPeerProvider.instance getAllPeers];
+    XCTAssertEqualObjects(cached, (@[good]));
+    XCTAssertEqual(cached.firstObject.peerConnectedCnt, 1);
+    XCTAssertFalse(manager.connected);
+    XCTAssertNil(manager.downloadPeer);
+    XCTAssertEqual([[manager valueForKey:@"abandonPeers"] count], 0u);
+
+    // A fresh discovery can return the same address. A late close cannot invalidate it again.
+    BTPeer *fresh = [[BTPeer alloc] initWithAddress:bad.peerAddress port:bad.peerPort timestamp:0 services:1];
+    [BTPeerProvider.instance addPeers:@[fresh]];
+    fresh.delegate = manager;
+    [fresh setValue:@(BTPeerStatusConnecting) forKey:@"status"];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObject:fresh];
+    [manager peer:bad disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.connectedPeers.anyObject, fresh);
+    XCTAssertEqual([BTPeerProvider.instance getAllPeers].count, 2u);
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testStopDistinguishesFailuresFromLocalClosesBeforeSocketCallbacks {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    manager.running = YES;
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    NSMutableArray<BTPeer *> *peers = [NSMutableArray array];
+    for (uint32_t i = 1; i <= 6; i++) {
+        BTPeer *peer = [[BTPeer alloc] initWithAddress:i port:8333 timestamp:0 services:1];
+        peer.delegate = manager;
+        [peer setValue:@(i <= 3 || i == 6 ? BTPeerStatusConnecting : BTPeerStatusConnected) forKey:@"status"];
+        [peers addObject:peer];
+    }
+    [BTPeerProvider.instance addPeers:peers];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObjectsFromArray:peers];
+    NSError *timeout = [NSError errorWithDomain:@"bitheri" code:ERR_PEER_TIMEOUT_CODE userInfo:nil];
+    queue.suspended = YES;
+    @try {
+        // No socket run loop. All close callbacks are still outstanding at stop.
+        [peers[0] disconnectWithError:timeout];
+        [peers[1] disconnectWithError:[NSError errorWithDomain:NSPOSIXErrorDomain code:54 userInfo:nil]];
+        [peers[2] stream:[NSInputStream inputStreamWithData:[NSData data]] handleEvent:NSStreamEventEndEncountered];
+        [peers[3] disconnectPeer]; // Local closure, e.g. a change of download peer.
+        [peers[3] disconnectWithError:timeout]; // Late timer on the same closed socket.
+        [manager stop];
+        [peers[4] disconnectWithError:timeout]; // The session is already stopped.
+    } @finally {
+        queue.suspended = NO;
+        [queue waitUntilAllOperationsAreFinished];
+    }
+    NSSet *cached = [NSSet setWithArray:[BTPeerProvider.instance getAllPeers]];
+    XCTAssertEqualObjects(cached, ([NSSet setWithObjects:peers[3], peers[4], peers[5], nil]));
+    XCTAssertEqual(manager.connectedPeers.count, 0u);
+    XCTAssertEqual(manager.searches, 0u);
+}
+
+- (void)testEstablishedStreamLossPreservesCacheButProtocolFailuresAndTimeoutsDoNot {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    manager.running = YES;
+    manager.pendingLimits = [NSMutableArray array];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    NSMutableArray<BTPeer *> *peers = [NSMutableArray array];
+    for (uint32_t i = 1; i <= 6; i++) {
+        BTPeer *peer = [[BTPeer alloc] initWithAddress:i port:8333 timestamp:0 services:1];
+        peer.delegate = manager;
+        [peer setValue:@(BTPeerStatusConnected) forKey:@"status"];
+        [peers addObject:peer];
+    }
+    [BTPeerProvider.instance addPeers:peers];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObjectsFromArray:peers];
+    NSError *reset = [NSError errorWithDomain:NSPOSIXErrorDomain code:ECONNRESET userInfo:nil];
+    NSInputStream *stream = [NSInputStream inputStreamWithData:[NSData data]];
+    // Exercise both a completed callback and a close still pending at stop.
+    [peers[0] disconnectWithError:reset];
+    [peers[1] stream:stream handleEvent:NSStreamEventEndEncountered];
+    [manager peer:peers[0] disconnectedWithError:reset];
+    [manager peer:peers[1] disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.connectedPeers.count, 4u);
+    [peers[2] disconnectWithError:reset];
+    [peers[3] stream:stream handleEvent:NSStreamEventEndEncountered];
+    [peers[4] disconnectForFailure];
+    [peers[5] disconnectWithError:[NSError errorWithDomain:@"bitheri" code:ERR_PEER_TIMEOUT_CODE userInfo:nil]];
+    [manager stop];
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects([NSSet setWithArray:BTPeerProvider.instance.getAllPeers],
+                          [NSSet setWithArray:[peers subarrayWithRange:NSMakeRange(0, 4)]]);
+    [manager.pendingLimits removeAllObjects];
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testStopDoesNotEvictReplacementOrAnotherPortAtTheSameIP {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    manager.running = YES;
+    BTPeer *old = [[BTPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:1];
+    BTPeer *live = [[BTPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:1];
+    BTPeer *custom = [[BTPeer alloc] initWithAddress:2 port:18444 timestamp:0 services:1];
+    BTPeer *cached = [[BTPeer alloc] initWithAddress:2 port:8333 timestamp:0 services:1];
+    custom.customPeer = YES;
+    [BTPeerProvider.instance addPeers:@[live, cached]];
+    for (BTPeer *p in @[old, live, custom]) {
+        p.delegate = manager;
+        [p setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    }
+    NSMutableSet *active = [manager valueForKey:@"mutableConnectedPeers"];
+    [active addObjectsFromArray:@[old, custom]];
+    NSError *timeout = [NSError errorWithDomain:@"bitheri" code:ERR_PEER_TIMEOUT_CODE userInfo:nil];
+    [old disconnectWithError:timeout];
+    [custom disconnectWithError:timeout];
+    [custom connectError]; // A live callback must also leave the public port alone.
+    XCTAssertEqual(BTPeerProvider.instance.getAllPeers.count, 2u);
+    [active removeObject:old];
+    [active addObject:live];
+    [manager stop];
+    [manager peer:old disconnectedWithError:timeout];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects([NSSet setWithArray:[BTPeerProvider.instance getAllPeers]],
+                          ([NSSet setWithObjects:live, cached, nil]));
+}
+
+- (void)testStopKeepsPeerWhenLocalCheckpointNeedsRechecking {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    manager.running = YES;
+    HeaderTestPeer *peer = [self startPeerAtHeight:fixtureHeight + 2];
+    HeaderTestChain *chain = [HeaderTestChain new];
+    chain.lastBlock = [self blockAtIndex:0];
+    peer.walletChain = (id)chain;
+    peer.delegate = manager;
+    [BTPeerProvider.instance addPeers:@[peer]];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObject:peer];
+    // Replay the checkpoint explicitly, even when another test populated the shared prefix.
+    [peer acceptMainnetHeaders:[self wireHeaders:@[self.headers[0]]]];
+    [peer acceptMainnetHeaders:[self wireHeaders:@[]]];
+    XCTAssertTrue(peer.closed);
+    XCTAssertNotNil(peer.suggestedCheckpoint);
+    [manager stop];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects([BTPeerProvider.instance getAllPeers], (@[peer]));
+}
+
+- (DiscoveryTestManager *)feeManager {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
     manager.running = manager.alreadySynced = YES;
     [manager setValue:@YES forKey:@"connected"];
     [manager setValue:@(UIApplicationStateActive) forKey:@"appState"];
@@ -1946,6 +2374,138 @@ static const uint32_t fixtureHeight = 977760;
     [queue waitUntilAllOperationsAreFinished];
 }
 
+- (void)testInterruptedPeerKeepsItsCacheButYieldsToASpareUntilRestart {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    manager.running = YES;
+    manager.pendingLimits = [NSMutableArray array];
+    manager.ordinarySeeds = @[];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    BTPeer *peer = [[BTPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:1];
+    BTPeer *spare = [[BTPeer alloc] initWithAddress:2 port:8333 timestamp:0 services:1];
+    [BTPeerProvider.instance addPeers:@[peer, spare]];
+    [peer connectSucceed];
+    peer.delegate = manager;
+    [peer setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObject:peer];
+    [peer stream:[NSInputStream inputStreamWithData:[NSData data]] handleEvent:NSStreamEventEndEncountered];
+    [manager peer:peer disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects([manager localPeersWithMaxPeerCount:1], (@[spare]));
+    XCTAssertEqualObjects([manager feeProbeBatchFrom:@[peer]], (@[spare]));
+    XCTAssertEqual(BTPeerProvider.instance.getAllPeers.count, 2u);
+    [manager stop];
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertTrue([[manager localPeersWithMaxPeerCount:2] containsObject:peer]);
+    manager.pendingLimits = nil;
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testInterruptedPeerRetriesWhileDNSIsStillPendingWithoutBackoff {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    manager.running = YES;
+    manager.localPeers = @[];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    BTPeer *peer = [[BTPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:1];
+    [BTPeerProvider.instance addPeers:@[peer]];
+    peer.delegate = manager;
+    [peer setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObject:peer];
+    [peer stream:[NSInputStream inputStreamWithData:[NSData data]] handleEvent:NSStreamEventEndEncountered];
+    [manager peer:peer disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertNil([manager valueForKey:@"reconnectRetry"]);
+    XCTAssertEqualObjects([manager valueForKey:@"reconnectDelay"], @0);
+    manager.pendingDNS = [NSMutableArray array];
+    [manager start];
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.pendingDNS.count, 1u);
+    FeeTestPeer *retry = [[FeeTestPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:1];
+    retry.started = [self expectationWithDescription:@"local retry independent of DNS"];
+    manager.localPeers = @[retry];
+    [self waitForExpectationsWithTimeout:CONNECT_TIMEOUT + 3 handler:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual([manager.connectedPeers member:peer], retry);
+    XCTAssertEqual(manager.pendingDNS.count, 1u);
+    XCTAssertEqualObjects(BTPeerProvider.instance.getAllPeers, (@[peer]));
+    manager.pendingDNS = nil;
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testNewDiscoveryExcludesRecentFailureAcrossRestartButAllowsAnotherPort {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    manager.running = YES;
+    manager.localPeers = @[];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    BTPeer *bad = [[BTPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:1];
+    [BTPeerProvider.instance addPeers:@[bad]];
+    bad.delegate = manager;
+    [bad setValue:@(BTPeerStatusConnecting) forKey:@"status"];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObject:bad];
+    FeeTestPeer *duplicate = [[FeeTestPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:1];
+    manager.feeSeeds = manager.ordinarySeeds = @[duplicate];
+    [bad disconnectForFailure];
+    [manager peer:bad disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.connectedPeers.count, 0u);
+    XCTAssertEqual(BTPeerProvider.instance.getAllPeers.count, 0u);
+    XCTAssertEqual([manager feeProbeBatchFrom:@[duplicate]].count, 0u);
+    [manager stop];
+    FeeTestPeer *other = [[FeeTestPeer alloc] initWithAddress:1 port:18333 timestamp:0 services:1];
+    manager.ordinarySeeds = @[duplicate, other];
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual([manager.connectedPeers member:other], other);
+    XCTAssertEqual(duplicate.status, BTPeerStatusDisconnected);
+    XCTAssertEqual(BTPeerProvider.instance.getAllPeers.count, 1u);
+    XCTAssertEqual([BTPeerProvider.instance.getAllPeers.firstObject peerPort], other.peerPort);
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testFailedPeerCannotReturnInEitherPendingDNSReply {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    manager.localPeers = @[];
+    manager.pendingDNS = [NSMutableArray array];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    BTPeer *bad = [[BTPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:1];
+    bad.delegate = manager;
+    [bad setValue:@(BTPeerStatusConnecting) forKey:@"status"];
+    [BTPeerProvider.instance addPeers:@[bad]];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObject:bad];
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.pendingDNS.count, 1u);
+    [bad disconnectForFailure];
+    [manager peer:bad disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(BTPeerProvider.instance.getAllPeers.count, 0u);
+    FeeTestPeer *duplicate = [[FeeTestPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:1];
+    FeeTestPeer *first = [[FeeTestPeer alloc] initWithAddress:2 port:8333 timestamp:0 services:1];
+    FeeTestPeer *second = [[FeeTestPeer alloc] initWithAddress:3 port:8333 timestamp:0 services:1];
+    void (^bloom)(NSArray *) = manager.pendingDNS.firstObject;
+    [queue addOperationWithBlock:^{ bloom(@[duplicate, first]); }];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects(BTPeerProvider.instance.getAllPeers, (@[first]));
+    XCTAssertEqual(manager.pendingDNS.count, 2u);
+    void (^ordinary)(NSArray *) = manager.pendingDNS.lastObject;
+    manager.pendingDNS = nil;
+    [queue addOperationWithBlock:^{ ordinary(@[duplicate, second]); }];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(duplicate.status, BTPeerStatusDisconnected);
+    XCTAssertEqualObjects(manager.connectedPeers, ([NSSet setWithObjects:first, second, nil]));
+    XCTAssertEqualObjects([NSSet setWithArray:BTPeerProvider.instance.getAllPeers], manager.connectedPeers);
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
 - (void)testNonBloomPeerCannotImmediatelyReenterThroughDNSOrCache {
     DiscoveryTestManager *manager = [self feeManager];
     NSOperationQueue *queue = [manager valueForKey:@"q"];
@@ -1968,10 +2528,12 @@ static const uint32_t fixtureHeight = 977760;
     XCTAssertEqual([manager feeProbeBatchFrom:@[duplicate]].count, 0u);
     FeeTestPeer *other = [[FeeTestPeer alloc] initWithAddress:96 port:8333 timestamp:0 services:0];
     manager.ordinarySeeds = @[duplicate, other];
-    XCTAssertEqualObjects([manager bestPeersWithMaxPeerCount:2], (@[other]));
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects(manager.connectedPeers, [NSSet setWithObject:other]);
     [manager stop];
     [queue waitUntilAllOperationsAreFinished];
-    XCTAssertNil([manager valueForKey:@"bloomCooldown"]);
+    XCTAssertNil([manager valueForKey:@"peerCooldown"]);
 }
 
 - (void)testBloomCooldownExpiresAndRefillsAlongsideALivePeer {
@@ -2264,22 +2826,65 @@ static const uint32_t fixtureHeight = 977760;
 }
 
 - (void)testDiscoveryPrefersCachedThenBloomThenOrdinarySeedsWithoutClearingPeers {
-    DiscoveryTestManager *manager = [self feeManager];
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
     BTPeer *cached = [[FeeTestPeer alloc] initWithAddress:31 port:8333 timestamp:0 services:0];
     BTPeer *bloom = [[FeeTestPeer alloc] initWithAddress:32 port:8333 timestamp:0 services:0];
     BTPeer *ordinary = [[FeeTestPeer alloc] initWithAddress:33 port:8333 timestamp:0 services:0];
     [BTPeerProvider.instance addPeers:@[cached]];
     manager.feeSeeds = @[cached, bloom];
     manager.ordinarySeeds = @[ordinary];
-    XCTAssertEqualObjects([manager bestPeersWithMaxPeerCount:2], (@[cached, bloom]));
+    XCTAssertEqualObjects([manager localPeersWithMaxPeerCount:2], (@[cached]));
+    manager.localPeers = @[cached]; // Use in-memory sockets for the cached address.
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects(manager.connectedPeers, ([NSSet setWithObjects:cached, bloom, nil]));
     XCTAssertEqual(manager.ordinaryLookups, 0u);
-    XCTAssertEqualObjects([manager bestPeersWithMaxPeerCount:3].lastObject, ordinary);
+    manager.peerLimit = 3;
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.connectedPeers.count, 3u);
+    XCTAssertEqual([manager.connectedPeers member:ordinary], ordinary);
     XCTAssertEqual(manager.ordinaryLookups, 1u);
     manager.feeSeeds = manager.ordinarySeeds = @[];
-    XCTAssertEqual([manager bestPeersWithMaxPeerCount:4].count, 3u);
+    manager.peerLimit = 4;
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.connectedPeers.count, 3u);
     XCTAssertEqual([BTPeerProvider.instance getPeersWithLimit:4].count, 3u);
     [manager stop];
     [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+}
+
+- (void)testCachedPeerConnectsBeforeDNSAndLateResultsCannotCrossRestart {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    FeeTestPeer *cached = [[FeeTestPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:0];
+    FeeTestPeer *stale = [[FeeTestPeer alloc] initWithAddress:2 port:8333 timestamp:0 services:0];
+    FeeTestPeer *fresh = [[FeeTestPeer alloc] initWithAddress:3 port:8333 timestamp:0 services:0];
+    manager.localPeers = @[cached];
+    manager.pendingDNS = [NSMutableArray array];
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(cached.status, BTPeerStatusConnecting);
+    XCTAssertEqual(manager.pendingDNS.count, 1u);
+    [manager stop];
+    manager.localPeers = @[];
+    [manager start];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.pendingDNS.count, 2u);
+    void (^oldLookup)(NSArray *) = manager.pendingDNS.firstObject;
+    void (^newLookup)(NSArray *) = manager.pendingDNS.lastObject;
+    manager.pendingDNS = nil;
+    [queue addOperationWithBlock:^{ oldLookup(@[stale]); newLookup(@[fresh]); }];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(stale.status, BTPeerStatusDisconnected);
+    XCTAssertEqualObjects(manager.connectedPeers, [NSSet setWithObject:fresh]);
+    XCTAssertEqualObjects(BTPeerProvider.instance.getAllPeers, (@[fresh]));
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
 }
 
 - (void)testFeeProbeBatchSkipsConnectedAbandonedAndDuplicateAddresses {
@@ -2412,6 +3017,130 @@ static const uint32_t fixtureHeight = 977760;
     }
 }
 
+- (NSArray<HeaderTestPeer *> *)peersVerifyingCount:(uint32_t)count connections:(NSUInteger)connections {
+    BTBlock *seed = syncHeader(0, nil, 0);
+    seed.blockNo = fixtureHeight - (count / BLOCK_DIFFICULTY_INTERVAL) * BLOCK_DIFFICULTY_INTERVAL;
+    [BTBlockChain.instance setValue:seed forKey:@"spvCheckpoint"];
+    NSMutableArray<HeaderTestPeer *> *peers = [NSMutableArray array];
+    for (NSUInteger i = 0; i < connections; i++) {
+        [peers addObject:[self startPeerAtHeight:seed.blockNo + count - 1]];
+    }
+    dispatch_apply(connections, DISPATCH_APPLY_AUTO, ^(size_t p) {
+        HeaderTestPeer *peer = peers[p];
+        NSData *parent = nil;
+        for (uint32_t i = 0; i < count; i++) @autoreleasepool {
+            SyntheticSyncHeader *header = syncHeader(i, parent, 0);
+            if (![peer appendMainnetHeader:header] || !header.checked) {
+                XCTFail(@"Peer %zu did not verify header %u", p, i);
+                return;
+            }
+            parent = header.blockHash;
+        }
+    });
+    // Deduplicating only at publication would still leave six copies at peak.
+    NSArray<NSData *> *common = [peers.firstObject valueForKeyPath:@"buildingHeaders.complete"];
+    XCTAssertEqual(common.count, count / BLOCK_DIFFICULTY_INTERVAL);
+    for (HeaderTestPeer *peer in peers) {
+        XCTAssertNil(peer.verifiedHeaders);
+        NSArray<NSData *> *complete = [peer valueForKeyPath:@"buildingHeaders.complete"];
+        XCTAssertEqual(complete.count, common.count);
+        for (NSUInteger i = 0; i < common.count; i++) XCTAssertEqual(complete[i], common[i]);
+    }
+    for (HeaderTestPeer *peer in peers) {
+        [peer acceptMainnetHeaders:[self wireHeaders:@[]]];
+        XCTAssertEqual(peer.versionLastBlock, seed.blockNo + count - 1);
+        XCTAssertFalse(peer.closed);
+        XCTAssertNil([peer valueForKey:@"buildingHeaders"]);
+    }
+    return peers;
+}
+
+- (void)testConcurrentProofsShareOnlyCompletePeriodsAndResumeByHeight {
+    uint32_t interval = BLOCK_DIFFICULTY_INTERVAL;
+    NSArray<HeaderTestPeer *> *peers = [self peersVerifyingCount:2 * interval + 2 connections:6];
+    HeaderTestPeer *first = peers.firstObject;
+    XCTAssertEqual(first.verifiedHeaders.count, 3u);
+    NSHashTable *tails = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    for (HeaderTestPeer *peer in peers) {
+        XCTAssertEqual(peer.verifiedHeaders[0], first.verifiedHeaders[0]);
+        XCTAssertEqual(peer.verifiedHeaders[1], first.verifiedHeaders[1]);
+        XCTAssertEqualObjects(peer.verifiedHeaders.lastObject, first.verifiedHeaders.lastObject);
+        [tails addObject:peer.verifiedHeaders.lastObject];
+        XCTAssertEqual([peer compareChainWork:first], NSOrderedSame);
+        XCTAssertNil([peer verifiedWorkAtHeight:peer.versionLastBlock + 1]);
+    }
+    XCTAssertEqual(tails.count, peers.count);
+
+    // Rebuild the preceding period and the short tail from the existing 100-byte record.
+    NSMutableArray *blocks = [NSMutableArray array];
+    BTBlock *tip = nil;
+    for (uint32_t i = 0; i < 2 * interval + 2; i++) {
+        tip = syncHeader(i, tip.blockHash, 0);
+        tip.blockNo = BTBlockChain.instance.spvCheckpoint.blockNo + i;
+        if (i >= interval) [blocks addObject:tip];
+    }
+    ResumeBlockProvider *db = [ResumeBlockProvider new];
+    db.blocks = blocks.reverseObjectEnumerator.allObjects;
+    NSData *record = [first resumeRecordForBlock:tip];
+    XCTAssertEqual(record.length, 100u);
+    NSArray *restored = [BTPeer restoreHeaders:record provider:db];
+    XCTAssertEqualObjects(restored, [first.verifiedHeaders subarrayWithRange:NSMakeRange(1, 2)]);
+    XCTAssertEqual(restored.firstObject, first.verifiedHeaders[1]);
+}
+
+- (void)testCachedPeriodBoundaryAndForkReuseOnlyTheCommonPrefix {
+    uint32_t boundary = 2 * BLOCK_DIFFICULTY_INTERVAL;
+    HeaderTestPeer *original = [self peersVerifyingCount:boundary + 2 connections:1].firstObject;
+    uint32_t height = original.versionLastBlock;
+    HeaderTestPeer *next = [self startPeerAtHeight:height];
+    NSData *parent = next.locators[1]; // End of the second complete period.
+    BTBlock *transition = syncHeader(boundary, parent, 0);
+    XCTAssertTrue([next appendMainnetHeader:transition]);
+    XCTAssertTrue([next appendMainnetHeader:syncHeader(boundary + 1, transition.blockHash, 0)]);
+    [next acceptMainnetHeaders:[self wireHeaders:@[]]];
+    XCTAssertEqual(next.verifiedHeaders[1], original.verifiedHeaders[1]);
+    XCTAssertEqualObjects(next.verifiedTipHash, original.verifiedTipHash);
+    XCTAssertEqualObjects([next verifiedWorkAtHeight:height], [original verifiedWorkAtHeight:height]);
+
+    HeaderTestPeer *bad = [self startPeerAtHeight:height];
+    BTBlock *invalid = syncHeader(boundary, parent, 0);
+    [invalid setValue:@(invalid.blockBits + 1) forKey:@"blockBits"];
+    XCTAssertFalse([bad appendMainnetHeader:invalid]);
+    XCTAssertTrue(bad.closed);
+
+    __weak NSData *discardedPeriod;
+    @autoreleasepool {
+        HeaderTestPeer *fork = [self startPeerAtHeight:height];
+        // Fork one block before the retarget, inside a previously sealed period.
+        NSData *previous = fork.locators[2];
+        for (uint32_t i = boundary - 1; i <= boundary + 1; i++) {
+            BTBlock *block = syncHeader(i, previous, 1);
+            XCTAssertTrue([fork appendMainnetHeader:block]);
+            previous = block.blockHash;
+        }
+        [fork acceptMainnetHeaders:[self wireHeaders:@[]]];
+        XCTAssertEqual(fork.verifiedHeaders[0], original.verifiedHeaders[0]);
+        XCTAssertNotEqual(fork.verifiedHeaders[1], original.verifiedHeaders[1]);
+        XCTAssertTrue([original matchesVerifiedHash:parent atHeight:height - 2]);
+        XCTAssertFalse([fork matchesVerifiedHash:parent atHeight:height - 2]);
+        XCTAssertEqual([fork compareChainWork:original], NSOrderedSame);
+        discardedPeriod = fork.verifiedHeaders[1];
+    }
+    XCTAssertNil(discardedPeriod);
+}
+
+- (void)testProofEndingAtPeriodBoundaryHasNoEmptyTail {
+    HeaderTestPeer *first = [self peersVerifyingCount:BLOCK_DIFFICULTY_INTERVAL connections:1].firstObject;
+    XCTAssertEqual(first.verifiedHeaders.count, 1u);
+    XCTAssertTrue([first matchesVerifiedHash:first.verifiedTipHash atHeight:first.versionLastBlock]);
+    HeaderTestPeer *replay = [self startPeerAtHeight:first.versionLastBlock];
+    BTBlock *last = syncHeader(BLOCK_DIFFICULTY_INTERVAL - 1, replay.locators.firstObject, 0);
+    XCTAssertTrue([replay appendMainnetHeader:last]);
+    [replay acceptMainnetHeaders:[self wireHeaders:@[]]];
+    XCTAssertEqual(replay.verifiedHeaders.firstObject, first.verifiedHeaders.firstObject);
+    XCTAssertEqual([replay compareChainWork:first], NSOrderedSame);
+}
+
 - (void)testRestoreAndLiveSyncRejectAWeakerConflictingBranch {
     HeaderTestPeer *best = [self startPeerAtHeight:977762];
     [best acceptMainnetHeaders:[self wireHeaders:self.headers]];
@@ -2430,20 +3159,20 @@ static const uint32_t fixtureHeight = 977760;
     XCTAssertTrue([manager verifyRelayedBlocks:@[[self blockAtIndex:1]] fromPeer:shorter]);
 
     // Model two already verified branches. Only the shorter peer agrees with the restored tip.
-    NSMutableData *records = [[shorter valueForKey:@"verifiedHeaders"] mutableCopy];
+    NSMutableData *records = [shorter.verifiedHeaders.firstObject mutableCopy];
     NSRange tip = [records rangeOfData:shorter.verifiedTipHash options:NSDataSearchBackwards range:NSMakeRange(0, records.length)];
     [records resetBytesInRange:tip];
     RestoreHeaderTestPeer *peer = [RestoreHeaderTestPeer new];
     __block NSNumber *result = nil;
     BTBlock *fork = [self alternateTipAfter:chain.lastBlock];
-    [shorter setValue:records forKey:@"verifiedHeaders"];
+    shorter.verifiedHeaders = @[[records copy]];
     XCTAssertTrue([shorter matchesVerifiedHash:fork.blockHash atHeight:fork.blockNo]);
     XCTAssertFalse([manager prepareLocalChainForPeer:shorter]);
     XCTAssertFalse([manager verifyRelayedBlocks:@[fork] fromPeer:shorter]);
     XCTAssertNil(manager.blocksRemainingForSend);
 
     [peer verifyRestoredTip:fork completion:^(BOOL ok) { result = @(ok); }];
-    [peer setValue:records forKey:@"verifiedHeaders"];
+    peer.verifiedHeaders = @[[records copy]];
     [peer finishHandshake];
     XCTAssertEqualObjects(result, @NO);
 }
@@ -2648,10 +3377,10 @@ static const uint32_t fixtureHeight = 977760;
     [localPeer acceptMainnetHeaders:headers];
     [other acceptMainnetHeaders:headers];
     // Model a competing validated tip with identical cumulative work.
-    NSMutableData *records = [[other valueForKey:@"verifiedHeaders"] mutableCopy];
+    NSMutableData *records = [other.verifiedHeaders.firstObject mutableCopy];
     NSRange tip = [records rangeOfData:other.verifiedTipHash options:NSDataSearchBackwards range:NSMakeRange(0, records.length)];
     [records resetBytesInRange:tip];
-    [other setValue:records forKey:@"verifiedHeaders"];
+    other.verifiedHeaders = @[[records copy]];
     [other setValue:@2 forKey:@"peerAddress"];
     [other awaitBlockAfterHeight:977762];
     HeaderTestChain *chain = [HeaderTestChain new];
@@ -2833,10 +3562,10 @@ static const uint32_t fixtureHeight = 977760;
     [taller acceptMainnetHeaders:[self wireHeaders:self.headers]];
     [taller setValue:@2 forKey:@"peerAddress"];
     // Give the taller competing tip less cumulative work than the local branch.
-    NSMutableData *records = [[taller valueForKey:@"verifiedHeaders"] mutableCopy];
+    NSMutableData *records = [taller.verifiedHeaders.firstObject mutableCopy];
     [records increaseLengthBy:records.length / self.headers.count]; // Extra record with zero work.
     [taller setValue:@977763 forKey:@"versionLastBlock"];
-    [taller setValue:records forKey:@"verifiedHeaders"];
+    taller.verifiedHeaders = @[[records copy]];
     HeaderTestChain *chain = [HeaderTestChain new];
     chain.lastBlock = [self blockAtIndex:2];
     BTPeerManager *manager = [HeaderTestManager new];
@@ -3005,7 +3734,7 @@ static const uint32_t fixtureHeight = 977760;
         db.blocks = @[tip, seed];
         NSData *record = [peer resumeRecordForBlock:tip];
         XCTAssertNotNil(record);
-        XCTAssertEqualObjects([BTPeer restoreHeaders:record provider:db], [peer valueForKey:@"verifiedHeaders"]);
+        XCTAssertEqualObjects([BTPeer restoreHeaders:record provider:db], peer.verifiedHeaders);
 
         HeaderTestPeer *next = [self startPeerAtHeight:tip.blockNo];
         XCTAssertEqualObjects(next.locators.firstObject, seed.blockHash);
@@ -3166,7 +3895,7 @@ static const uint32_t fixtureHeight = 977760;
     XCTAssertEqual(record.length, 100u);
     ResumeBlockProvider *db = [ResumeBlockProvider new];
     db.blocks = @[tip, [self blockAtIndex:1], [self blockAtIndex:0]];
-    XCTAssertEqualObjects([BTPeer restoreHeaders:record provider:db], [peer valueForKey:@"verifiedHeaders"]);
+    XCTAssertEqualObjects([BTPeer restoreHeaders:record provider:db], peer.verifiedHeaders);
     NSMutableData *damaged = record.mutableCopy;
     [damaged resetBytesInRange:NSMakeRange(36, 32)];
     XCTAssertNil([BTPeer restoreHeaders:damaged provider:db]);
@@ -3316,6 +4045,82 @@ static const uint32_t fixtureHeight = 977760;
     XCTAssertEqualObjects(manager.blocksRemainingForSend, @0);
 }
 
+- (void)testWalletRequestsNextHeaderBatchOnlyAfterSavingThePreviousOne {
+    [self checkWalletHeaderBatchStoppingDuringSave:NO];
+}
+
+- (void)testStopDuringHeaderSaveCommitsCurrentBatchWithoutRequestingAnother {
+    [self checkWalletHeaderBatchStoppingDuringSave:YES];
+}
+
+- (void)checkWalletHeaderBatchStoppingDuringSave:(BOOL)stopDuringSave {
+    XCTestExpectation *ready = [self expectationWithDescription:@"wallet addresses loaded"];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        [BTAddressManager.instance initAddress];
+        [ready fulfill];
+    });
+    [self waitForExpectationsWithTimeout:5 handler:nil];
+    if (!BTAddressManager.instance.isReady) {
+        XCTFail(@"Cannot check batch processing before wallet addresses are ready");
+        return;
+    }
+
+    HeaderTestManager *manager = [self managerWithVerifiedLocalTip];
+    HeaderTestPeer *peer = manager.connectedPeers.anyObject;
+    HeaderBatchChain *chain = [HeaderBatchChain new];
+    BTBlock *base = [self blockAtIndex:0];
+    chain.stored = [@{base.blockHash:base} mutableCopy];
+    [chain setValue:base forKey:@"lastBlock"];
+    manager.blockChain = chain;
+    manager.downloadPeer = peer;
+    peer.delegate = manager;
+    peer.walletChain = chain;
+    peer.synchronising = YES;
+    [peer setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    NSString *key = @"bitheri.mainnet.verifiedHeaders.v1";
+    NSData *saved = [NSUserDefaults.standardUserDefaults dataForKey:key];
+    queue.suspended = YES;
+    @try {
+        [peer sendGetHeadersMessageWithLocators:@[base.blockHash] andHashStop:nil];
+        [self drainPeerLoop];
+        NSUInteger requests = peer.requests;
+        NSData *batch = [self wireHeaders:@[self.headers[1]]];
+        [peer acceptMessage:batch type:MSG_HEADERS];
+        [peer acceptMessage:batch type:MSG_HEADERS]; // unsolicited duplicate
+        [self drainPeerLoop];
+        XCTAssertEqual(peer.requests, requests);
+        XCTAssertEqual(chain.lastBlock, base);
+        XCTAssertEqual(queue.operationCount, 1u);
+        XCTestExpectation *committed = [self expectationWithDescription:@"first batch saved"];
+        // Keep the socket connected until the peer loop has handled any queued sends.
+        if (stopDuringSave) chain.duringSave = ^{ [manager stop]; };
+        [queue addOperationWithBlock:^{
+            if (stopDuringSave) queue.suspended = YES;
+            [committed fulfill];
+        }];
+        queue.suspended = NO;
+        [self waitForExpectationsWithTimeout:5 handler:nil];
+        [self drainPeerLoop];
+        XCTAssertEqual(chain.lastBlock.blockNo, base.blockNo + 1);
+        if (stopDuringSave) {
+            XCTAssertFalse(manager.running);
+            XCTAssertFalse(peer.closed);
+            XCTAssertEqual(peer.requests, requests);
+        } else {
+            XCTAssertEqual(peer.requests, requests + 1);
+            XCTAssertEqualObjects(peer.locators.firstObject, chain.lastBlock.blockHash);
+        }
+    } @finally {
+        chain.duringSave = nil;
+        queue.suspended = NO;
+        [queue waitUntilAllOperationsAreFinished];
+        peer.delegate = nil;
+        [peer setValue:nil forKey:@"runLoop"];
+        [NSUserDefaults.standardUserDefaults setObject:saved forKey:key];
+    }
+}
+
 - (void)testLateHeadersCannotAdvanceFilteredWalletSync {
     HeaderTestManager *manager = [self managerWithVerifiedLocalTip];
     HeaderTestPeer *peer = manager.connectedPeers.anyObject;
@@ -3351,6 +4156,70 @@ static const uint32_t fixtureHeight = 977760;
     [[manager valueForKey:@"mutableConnectedPeers"] removeAllObjects];
     [[manager valueForKey:@"mutableConnectedPeers"] addObject:fresh];
     XCTAssertEqualObjects(manager.blocksRemainingForSend, @0);
+}
+
+- (void)testStopCancelsLateHeaderProofEvenOnImmediateRestart {
+    HeaderTestManager *manager = [HeaderTestManager new];
+    manager.running = YES;
+    HeaderTestPeer *peer = [self startPeerAtHeight:fixtureHeight + 2];
+    NSUInteger requests = peer.requests;
+    peer.delegate = manager;
+    [peer setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObject:peer];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    queue.suspended = YES;
+    @try {
+        [manager stop];
+        manager.running = YES; // Old handshakes still belong to the stopped session.
+        [peer acceptMessage:[self wireHeaders:@[self.headers[0], self.headers[1]]] type:MSG_HEADERS];
+        [self drainPeerLoop];
+        XCTAssertFalse(peer.closed);
+        XCTAssertEqual(peer.requests, requests);
+    } @finally {
+        queue.suspended = NO;
+        [queue waitUntilAllOperationsAreFinished];
+        peer.delegate = nil;
+        [peer setValue:nil forKey:@"runLoop"];
+    }
+}
+
+- (void)testStopSuppressesQueuedRequestsAndStalledOutput {
+    HeaderTestManager *manager = [HeaderTestManager new];
+    manager.running = YES;
+    BTPeer *peer = [BTPeer new];
+    peer.delegate = manager;
+    [peer setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    [peer setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObject:peer];
+    StalledPeerOutput *stream = [StalledPeerOutput new];
+    [peer setValue:stream forKey:@"outputStream"];
+    NSMutableData *buffer = [NSMutableData data];
+    [peer setValue:buffer forKey:@"outputBuffer"];
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    queue.suspended = YES;
+    @try {
+        NSArray *hashes = @[[self blockAtIndex:0].blockHash];
+        [peer sendGetBlocksMessageWithLocators:hashes andHashStop:nil];
+        [self drainPeerLoop];
+        XCTAssertEqual(stream.attempts, 1u);
+        XCTAssertGreaterThan(buffer.length, 0u);
+        [peer sendGetDataMessageWithTxHashes:@[] andBlockHashes:hashes];
+        [peer sendGetHeadersMessageWithLocators:hashes andHashStop:nil];
+        [manager stop];
+        stream.result = 4096;
+        [peer stream:stream handleEvent:NSStreamEventHasSpaceAvailable];
+        [self drainPeerLoop];
+        [self drainPeerLoop];
+        XCTAssertEqual(peer.status, BTPeerStatusConnected);
+        XCTAssertEqual(stream.attempts, 1u);
+        XCTAssertEqual(buffer.length, 0u);
+        XCTAssertEqualObjects([peer valueForKey:@"normalHeaderRequests"], @0);
+    } @finally {
+        [peer setValue:nil forKey:@"runLoop"];
+        queue.suspended = NO;
+        [queue waitUntilAllOperationsAreFinished];
+        peer.delegate = nil;
+    }
 }
 
 - (void)testPaymentAnnouncementAndWitnessRequestUseTheSameTxid {

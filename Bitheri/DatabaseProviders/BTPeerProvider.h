@@ -35,6 +35,8 @@
 
 - (void)removePeer:(uint)address;
 
+- (void)removePeers:(NSArray<BTPeer *> *)peers;
+
 - (void)connectFail:(uint)address;
 
 - (void)connectSucceed:(uint)address;

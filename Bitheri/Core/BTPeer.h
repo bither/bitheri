@@ -67,6 +67,8 @@
 
 @optional
 - (void)peerRelayStateChanged:(BTPeer *)peer;
+// Queried on the socket run loop while the manager may still be draining its queue.
+- (BOOL)peerSessionStopped;
 
 @end
 
@@ -78,13 +80,16 @@ typedef enum {
 
 @interface BTPeer : NSObject <NSStreamDelegate>
 
-@property(nonatomic, assign) id <BTPeerDelegate> delegate;
+@property(nonatomic, weak) id <BTPeerDelegate> delegate;
 //@property (nonatomic, strong) dispatch_queue_t delegateQueue; // default is main queue
 
 // set this to the timestamp when the wallet was created to improve initial sync time (interval since refrence date)
 //@property (nonatomic, assign) NSTimeInterval earliestKeyTime;
 
 @property(nonatomic, readonly) BTPeerStatus status;
+// Recorded before the asynchronous socket close, only for a failure in a live session.
+@property(atomic, readonly) BOOL connectionFailed;
+@property(atomic, readonly) BOOL connectionInterrupted;
 @property(nonatomic, readonly) NSString *host;
 
 @property(nonatomic, readonly) uint32_t peerAddress;
@@ -145,6 +150,8 @@ typedef enum {
 - (void)connectPeer;
 
 - (void)disconnectPeer;
+
+- (void)disconnectForFailure;
 
 - (void)disconnectWithError:(NSError *)error;
 

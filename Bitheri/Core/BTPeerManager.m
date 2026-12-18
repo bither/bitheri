@@ -58,6 +58,10 @@ static const char *dns_seeds[] = {
 
 NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 
+static NSNumber *peerEndpoint(BTPeer *peer) {
+    return @(((uint64_t)peer.peerAddress << 16) | peer.peerPort);
+}
+
 @interface BTPeerManager ()
 
 @property(nonatomic, strong) NSMutableSet *abandonPeers;
@@ -69,10 +73,14 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 //@property (nonatomic, assign) NSTimeInterval earliestKeyTime;
 @property(nonatomic, assign) NSTimeInterval lastSyncProgress;
 @property(nonatomic, assign) NSUInteger syncTimeoutGeneration;
-@property(nonatomic, strong) NSObject *reconnectAttempt, *reconnectRetry;
+// Identity guards asynchronous results. Only the peer queue accesses the excluded endpoints.
+@property(atomic, strong) NSMutableSet<NSNumber *> *reconnectAttempt;
+@property(atomic, strong) NSObject *reconnectRetry;
 @property(nonatomic, strong) NSObject *refillRetry;
 @property(nonatomic) NSTimeInterval refillDelay;
-@property(nonatomic, strong) NSMutableSet<NSNumber *> *bloomCooldown;
+@property(nonatomic, strong) NSMutableSet<NSNumber *> *peerCooldown;
+@property(nonatomic) NSUInteger interruptedPeerCount;
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *peerFailureTimes;
 @property(nonatomic) NSTimeInterval reconnectDelay;
 @property(atomic) UIApplicationState appState;
 @property(nonatomic, strong) NSObject *feeSearch;
@@ -186,16 +194,19 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
     }
 }
 
-- (void)removeAllConnectedPeers {
+- (NSSet<BTPeer *> *)detachConnectedPeers {
     @synchronized (self.mutableConnectedPeers) {
+        NSSet *previous = [self.mutableConnectedPeers copy];
         [self.mutableConnectedPeers removeAllObjects];
+        return previous;
     }
 }
 
 - (void)removeDisconnectedPeers {
     @synchronized (self.mutableConnectedPeers) {
         NSSet *disconnectedPeers = [self.mutableConnectedPeers objectsPassingTest:^BOOL(BTPeer *peer, BOOL *stop) {
-            return peer.status == BTPeerStatusDisconnected;
+            // Let the close callback apply the retry policy before this slot is reused.
+            return peer.status == BTPeerStatusDisconnected && !peer.connectionFailed && !peer.connectionInterrupted;
         }];
         [self.mutableConnectedPeers minusSet:disconnectedPeers];
     }
@@ -312,54 +323,84 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 
 #pragma mark - peer & sync
 
-// A DNS seed can immediately return the same incompatible public peer again.
-- (void)deferNonBloomPeer:(BTPeer *)peer {
-    NSNumber *ip = @(peer.peerAddress);
-    if ([self.bloomCooldown containsObject:ip]) return;
-    if (!self.bloomCooldown) self.bloomCooldown = [NSMutableSet set];
-    NSMutableSet *cooldown = self.bloomCooldown;
-    [cooldown addObject:ip];
+// Keep failures out of both pending DNS replies and discovery immediately after a restart.
+- (void)excludeFailedPeer:(BTPeer *)peer {
+    NSNumber *endpoint = peerEndpoint(peer);
+    [self.reconnectAttempt addObject:endpoint];
+    if (!self.peerFailureTimes) self.peerFailureTimes = [NSMutableDictionary dictionary];
+    self.peerFailureTimes[endpoint] = @(NSDate.timeIntervalSinceReferenceDate);
+}
+
+- (BOOL)failedRecently:(NSNumber *)endpoint {
+    NSNumber *failure = self.peerFailureTimes[endpoint];
+    if (!failure) return NO;
+    NSTimeInterval elapsed = NSDate.timeIntervalSinceReferenceDate - failure.doubleValue;
+    return elapsed >= 0 && elapsed < CONNECT_TIMEOUT;
+}
+
+// Snapshot once per discovery so expiry between the two seed replies cannot reintroduce a failure.
+- (NSMutableSet<NSNumber *> *)recentFailures {
+    NSMutableSet *excluded = [NSMutableSet set];
+    for (NSNumber *endpoint in self.peerFailureTimes.allKeys) {
+        if ([self failedRecently:endpoint]) [excluded addObject:endpoint];
+        else [self.peerFailureTimes removeObjectForKey:endpoint];
+    }
+    return excluded;
+}
+
+// Give other peers a chance without deleting a previously verified address.
+- (void)deferPeer:(BTPeer *)peer {
+    NSNumber *endpoint = peerEndpoint(peer);
+    if ([self.peerCooldown containsObject:endpoint]) return;
+    if (!self.peerCooldown) self.peerCooldown = [NSMutableSet set];
+    NSMutableSet *cooldown = self.peerCooldown;
+    [cooldown addObject:endpoint];
+    BOOL interrupted = peer.connectionInterrupted && !peer.connectionFailed;
+    if (interrupted) self.interruptedPeerCount++;
     __weak BTPeerManager *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(CONNECT_TIMEOUT * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         BTPeerManager *manager = weakSelf;
         [manager.q addOperationWithBlock:^{
-            if (manager.bloomCooldown != cooldown) return;
-            [cooldown removeObject:ip];
-            if (!cooldown.count) [manager refillForegroundPeers];
+            if (manager.peerCooldown != cooldown) return;
+            [cooldown removeObject:endpoint];
+            if (interrupted) {
+                manager.interruptedPeerCount--;
+                [manager retryInterruptedPeers];
+            } else if (!cooldown.count) [manager refillForegroundPeers];
         }];
     });
 }
 
-- (NSArray *)availablePublicPeers:(NSArray *)peers {
-    if (!self.bloomCooldown.count) return peers;
+- (NSArray *)availablePeers:(NSArray *)peers {
+    if (!self.peerCooldown.count && !self.reconnectAttempt.count) return peers;
     NSMutableArray *available = [NSMutableArray array];
     for (BTPeer *peer in peers) {
-        if (![self.bloomCooldown containsObject:@(peer.peerAddress)]) [available addObject:peer];
+        NSNumber *endpoint = peerEndpoint(peer);
+        if ([self.peerCooldown containsObject:endpoint]) continue;
+        // Explicitly configured peers keep their existing retry policy.
+        if (!peer.customPeer && [self.reconnectAttempt containsObject:endpoint]) continue;
+        [available addObject:peer];
     }
     return available;
 }
 
-- (NSArray *)bestPeersWithMaxPeerCount:(int)maxPeerCount {
-    NSMutableOrderedSet *bestPeers = [NSMutableOrderedSet orderedSetWithArray:[self getPeersFromCustomPeer]];
+- (NSArray *)localPeersWithMaxPeerCount:(int)maxPeerCount {
+    NSMutableOrderedSet *bestPeers = [NSMutableOrderedSet orderedSetWithArray:[self availablePeers:[self getPeersFromCustomPeer]]];
     if (bestPeers.count < maxPeerCount) {
-        NSArray *cached = [BTPeerProvider.instance getPeersWithLimit:maxPeerCount + (int)self.bloomCooldown.count];
-        [bestPeers addObjectsFromArray:[self availablePublicPeers:cached]];
-    }
-    // Prefer peers offering SPV filters without deleting cached addresses on DNS failure.
-    if (bestPeers.count < maxPeerCount && !BITCOIN_TESTNET) {
-        NSArray *bloomPeers = [self availablePublicPeers:[self peersFromDNSWithBloom:YES]];
-        if (!self.running || self.disconnectingPeers) return @[];
-        [BTPeerProvider.instance addPeers:bloomPeers];
-        [bestPeers addObjectsFromArray:bloomPeers];
-    }
-    if (bestPeers.count < maxPeerCount) {
-        NSArray *dnsPeers = [self availablePublicPeers:[self peersFromDNSWithBloom:NO]];
-        if (!self.running || self.disconnectingPeers) return @[];
-        [BTPeerProvider.instance addPeers:dnsPeers];
-        [bestPeers addObjectsFromArray:dnsPeers];
+        NSArray *cached = [BTPeerProvider.instance getPeersWithLimit:maxPeerCount + (int)self.peerCooldown.count];
+        [bestPeers addObjectsFromArray:[self availablePeers:cached]];
     }
     return bestPeers.array;
+}
+
+- (void)resolvePeersWithBloom:(BOOL)bloom completion:(void (^)(NSArray *))completion {
+    NSObject *attempt = self.reconnectAttempt;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        if ([self peerSessionStopped] || self.reconnectAttempt != attempt) return;
+        NSArray *peers = [self peersFromDNSWithBloom:bloom];
+        [self.q addOperationWithBlock:^{ completion(peers); }];
+    });
 }
 
 // Match Android's parallel DNS lookup and limit each group of seeds to five seconds.
@@ -509,14 +550,6 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
         [self.q addOperationWithBlock:^{
             if (!self.running) return;
             self.connectFailure = 0;
-            NSSet *peersToDisconnect = self.connectedPeers;
-            for (BTPeer *peer in peersToDisconnect) {
-                [peer connectError];
-                [self.abandonPeers addObject:@(peer.peerAddress)];
-                [peer disconnectWithError:[NSError errorWithDomain:@"bitheri" code:ERR_PEER_DISCONNECT_CODE
-                                                          userInfo:@{NSLocalizedDescriptionKey : @"peer is abandon"}]];
-            }
-            [self removeAllConnectedPeers];
             [self reconnect];
         }];
     }
@@ -551,7 +584,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 
 // A failed refill must never delay recovery if the last live peer disconnects.
 - (void)scheduleForegroundRefill {
-    if (self.refillRetry || self.bloomCooldown.count || ![self needsForegroundPeers]) return;
+    if (self.reconnectAttempt || self.refillRetry || self.peerCooldown.count || ![self needsForegroundPeers]) return;
     self.refillDelay = self.refillDelay ? MIN(60, self.refillDelay * 2) : CONNECT_TIMEOUT;
     NSObject *retry = self.refillRetry = [NSObject new];
     __weak BTPeerManager *weakSelf = self;
@@ -613,14 +646,19 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
     return standby;
 }
 
+- (BOOL)deferredForFeeProbe:(BTPeer *)peer {
+    NSNumber *endpoint = peerEndpoint(peer);
+    return [self.peerCooldown containsObject:endpoint] || [self failedRecently:endpoint];
+}
+
 - (NSArray *)feeProbeBatchFrom:(NSArray *)seeds {
     NSUInteger limit = BTSettings.instance.maxPeerConnections;
     NSMutableSet *seen = [NSMutableSet setWithSet:[self.connectedPeers valueForKey:@"peerAddress"]];
-    if (self.bloomCooldown.count) [seen unionSet:self.bloomCooldown];
     NSMutableArray *batch = [NSMutableArray array];
     for (NSUInteger source = 0; source < 2 && batch.count < limit; source++) {
         NSArray *choices = source == 0 ? seeds : [BTPeerProvider.instance getPeersWithLimit:MAX_PEERS_COUNT];
         for (BTPeer *peer in choices) {
+            if ([self deferredForFeeProbe:peer]) continue;
             NSNumber *ip = @(peer.peerAddress);
             if ([seen containsObject:ip] || [self.abandonPeers containsObject:ip]) continue;
             [seen addObject:ip];
@@ -650,7 +688,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
     NSSet *connected = [self.connectedPeers valueForKey:@"peerAddress"];
     BTPeer *peer;
     while ((peer = self.feeCandidates.nextObject)) {
-        if ([self.bloomCooldown containsObject:@(peer.peerAddress)]) continue;
+        if ([self deferredForFeeProbe:peer]) continue;
         if ([connected containsObject:@(peer.peerAddress)] || [self.abandonPeers containsObject:@(peer.peerAddress)]) continue;
         self.feeProbe = peer;
         peer.feeProbe = YES;
@@ -686,10 +724,16 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
     return YES;
 }
 
-- (void)scheduleReconnect {
-    if (!self.running || self.connected || self.reconnectRetry) return;
+- (void)scheduleReconnectWithError:(NSError *)error {
+    // A verified peer already has a retry deadline. Don't stack backoff or fail a background fetch.
+    if ([self peerSessionStopped] || self.connected || self.reconnectRetry || self.interruptedPeerCount) return;
     self.reconnectDelay = self.reconnectDelay ? MIN(60, self.reconnectDelay * 2) : 5;
     NSObject *retry = self.reconnectRetry = [NSObject new];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([self peerSessionStopped] || self.reconnectRetry != retry) return;
+        [NSNotificationCenter.defaultCenter postNotificationName:BTPeerManagerSyncFailedNotification
+                object:nil userInfo:error ? @{@"error" : error} : nil];
+    });
     __weak BTPeerManager *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(self.reconnectDelay * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -704,6 +748,59 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
     });
 }
 
+- (int)peerLimit:(int)maxPeerCount {
+    return self.appState == UIApplicationStateBackground
+            ? MIN(maxPeerCount, BTSettings.instance.maxBackgroundPeerConnections) : maxPeerCount;
+}
+
+- (BOOL)canContinueReconnect:(NSObject *)attempt {
+    if (self.reconnectAttempt != attempt) return NO;
+    if (![self peerSessionStopped] && !self.reconnectRetry) return YES;
+    self.reconnectAttempt = nil;
+    return NO;
+}
+
+- (void)connectPeers:(NSArray *)peers maxPeerCount:(int)maxPeerCount {
+    for (BTPeer *peer in peers) {
+        int limit = [self peerLimit:maxPeerCount];
+        if ([self peerSessionStopped] || self.connectedPeerCount >= limit) break;
+        if ([self addConnectedPeer:peer maxPeerCount:limit]) {
+            peer.delegate = self;
+            [peer connectPeer];
+        }
+    }
+}
+
+- (void)retryInterruptedPeers {
+    int limit = [self peerLimit:BTSettings.instance.maxPeerConnections];
+    if ([self peerSessionStopped] || self.connectedPeerCount >= limit) return;
+    if (self.reconnectAttempt) {
+        // A slow seed lookup can still supply other peers. Don't wait for it or launch a second one.
+        [self connectPeers:[self localPeersWithMaxPeerCount:limit] maxPeerCount:limit];
+    } else {
+        [self reconnect];
+    }
+}
+
+// Start cached handshakes first. Apply seed results only to the discovery that requested them.
+- (void)fillPeerSlots:(int)maxPeerCount withBloom:(BOOL)bloom completion:(void (^)(void))completion {
+    if (self.connectedPeerCount >= [self peerLimit:maxPeerCount]) {
+        completion();
+        return;
+    }
+    NSObject *attempt = self.reconnectAttempt;
+    [self resolvePeersWithBloom:bloom completion:^(NSArray *results) {
+        if (![self canContinueReconnect:attempt]) return;
+        NSArray *peers = [self availablePeers:results];
+        if (peers.count) {
+            [BTPeerProvider.instance addPeers:peers];
+            [self connectPeers:peers maxPeerCount:maxPeerCount];
+        }
+        if (bloom) [self fillPeerSlots:maxPeerCount withBloom:NO completion:completion];
+        else completion();
+    }];
+}
+
 - (void)reconnect {
     if (!self.running)
         return;
@@ -711,50 +808,35 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
     [self.q addOperationWithBlock:^{
         if (!self.running || self.disconnectingPeers || self.reconnectAttempt || self.reconnectRetry) return;
         self.refillRetry = nil;
-        NSObject *attempt = self.reconnectAttempt = [NSObject new];
+        NSObject *attempt = self.reconnectAttempt = [self recentFailures];
         [BTPeer restoreMainnetHeaders];
         [self maxPeerCountWithCompletion:^(int maxPeerCount) {
             // maxPeerCountWithCompletion: switches queues to read UIApplication state.
             // Return to the peer manager's serial queue before accessing connectedPeers;
             // concurrent reconnect completions can otherwise mutate NSMutableSet at once.
             [self.q addOperationWithBlock:^{
-                if (self.reconnectAttempt != attempt) return;
-                self.reconnectAttempt = nil;
-                if (!self.running || self.disconnectingPeers || self.reconnectRetry) return;
+                if (![self canContinueReconnect:attempt]) return;
                 [self removeDisconnectedPeers];
                 NSUInteger before = self.connectedPeerCount;
-                if (before >= maxPeerCount) return;
-                NSMutableOrderedSet *peers = [NSMutableOrderedSet orderedSetWithArray:[self bestPeersWithMaxPeerCount:maxPeerCount]];
-                if (!self.running || self.disconnectingPeers) return; // DNS may have blocked across a stop
-
-                for (BTPeer *peer in peers) {
-                    // Discovery can outlast the foreground session. Keep live peers and cap new handshakes.
-                    NSUInteger limit = self.appState == UIApplicationStateBackground
-                            ? MIN(maxPeerCount, BTSettings.instance.maxBackgroundPeerConnections) : maxPeerCount;
-                    if (self.connectedPeerCount >= limit) break;
-                    if ([self addConnectedPeer:peer maxPeerCount:limit]) {
-                        peer.delegate = self;
-                        //                peer.delegateQueue = self.q;
-                        [peer connectPeer];
+                if (before >= maxPeerCount) {
+                    self.reconnectAttempt = nil;
+                    return;
+                }
+                [self connectPeers:[self localPeersWithMaxPeerCount:maxPeerCount] maxPeerCount:maxPeerCount];
+                [self fillPeerSlots:maxPeerCount withBloom:!BITCOIN_TESTNET completion:^{
+                    self.reconnectAttempt = nil;
+                    NSUInteger connectedPeerCount = [self connectedPeerCount];
+                    [self sendPeerCountChangeNotification:(int)connectedPeerCount];
+                    // Partial progress resets the backoff, but still leaves slots to fill.
+                    if (!connectedPeerCount || connectedPeerCount > before) self.refillDelay = 0;
+                    if (connectedPeerCount) [self scheduleForegroundRefill];
+                    if (connectedPeerCount == 0) {
+                        [self.downloadPeer setSynchronising:NO];
+                        [self syncStopped:NO];
+                        [self scheduleReconnectWithError:[NSError errorWithDomain:@"bitheri" code:1
+                                userInfo:@{NSLocalizedDescriptionKey : @"no peers found"}]];
                     }
-                }
-
-                NSUInteger connectedPeerCount = [self connectedPeerCount];
-                [self sendPeerCountChangeNotification:(int)connectedPeerCount];
-                // Partial progress resets the backoff, but still leaves slots to fill.
-                if (!connectedPeerCount || connectedPeerCount > before) self.refillDelay = 0;
-                if (connectedPeerCount && connectedPeerCount < maxPeerCount) [self scheduleForegroundRefill];
-                if (connectedPeerCount == 0) {
-                    [self.downloadPeer setSynchronising:NO];
-                    [self syncStopped:NO];
-                    [self scheduleReconnect];
-
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        [[NSNotificationCenter defaultCenter] postNotificationName:BTPeerManagerSyncFailedNotification
-                                                                            object:nil userInfo:@{@"error" : [NSError errorWithDomain:@"bitheri" code:1
-                                                                                                                             userInfo:@{NSLocalizedDescriptionKey : @"no peers found"}]}];
-                    });
-                }
+                }];
             }];
         }];
     }];
@@ -775,24 +857,41 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
         [self sendConnectedChangeNotification];
         [self sendSyncProgressNotification];
         [self.q addOperationWithBlock:^{
+            // Detach even pending handshakes before a queued restart can select the same addresses.
+            NSSet<BTPeer *> *previous = [self detachConnectedPeers];
+            BTPeer *downloadPeer = self.downloadPeer;
+            self->_connected = NO;
+            self.downloadPeer = nil;
+            self.refreshingStandby = nil;
+            [self endSyncSession:NO];
             self.reconnectAttempt = nil;
             self.reconnectRetry = nil;
             self.reconnectDelay = 0;
             self.refillRetry = nil;
             self.refillDelay = 0;
-            self.bloomCooldown = nil;
+            self.peerCooldown = nil;
+            self.interruptedPeerCount = 0;
             [self cancelFeeProbe];
             self.feeSearch = nil;
             self.feeCandidates = nil;
-            self.syncTimeoutGeneration++;
             [self.publishTimeouts removeAllObjects];
+            [self.txRelays removeAllObjects];
             self.suggestedHeight = 0;
             self.lastHeightCheck = 0;
-            NSSet *set = self.connectedPeers;
-            for (BTPeer *peer in set) {
-                [peer disconnectPeer];
+            NSMutableArray<BTPeer *> *failed = [NSMutableArray array];
+            for (BTPeer *peer in previous) {
+                if (peer.connectionFailed) {
+                    [self excludeFailedPeer:peer];
+                    [failed addObject:peer];
+                }
+                if (peer.status != BTPeerStatusDisconnected) [peer disconnectPeer];
+                // disconnectPeer marks the socket disconnected before we remove its send guard.
+                peer.delegate = nil;
             }
-            self.refreshingStandby = nil;
+            // The old callbacks are ignored. Retire confirmed failures before the next queued discovery.
+            if (failed.count) [BTPeerProvider.instance removePeers:failed];
+            [downloadPeer setSynchronising:NO];
+            if (previous.count) [self sendPeerCountChangeNotification:0];
             self.disconnectingPeers = NO;
         }];
     }
@@ -835,7 +934,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
         [self scheduleSyncTimeoutAfter:remaining];
     } else {
         DDLogDebug(@"%@:%d chain sync timed out", self.downloadPeer.host, self.downloadPeer.peerPort);
-        [self.downloadPeer disconnectPeer];
+        [self.downloadPeer disconnectForFailure];
     }
 }
 
@@ -855,6 +954,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 - (void)syncStopped:(BOOL)isSendSyncProgress {
     [self endSyncSession:isSendSyncProgress];
     self.bloomFilter = nil;
+    if ([self peerSessionStopped]) return;
     for (BTPeer *peer in self.connectedPeers) {
         [peer sendFilterLoadMessage:[self peerBloomFilter:peer]];
         for (BTTx *tx in [self publishedTransactions]) {
@@ -873,6 +973,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 }
 
 - (void)peerAbandon:(BTPeer *)peer; {
+    [self excludeFailedPeer:peer];
     [peer connectError];
     [self removeConnectedPeer:peer];
     [self.abandonPeers addObject:@(peer.peerAddress)];
@@ -1001,6 +1102,11 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 }
 
 #pragma mark - BTPeerDelegate
+
+- (BOOL)peerSessionStopped {
+    // stop marks the session immediately, even if a database write delays disconnects.
+    return !self.running || self.disconnectingPeers;
+}
 
 - (BOOL)hasLocalTipForPeer:(BTPeer *)peer {
     if (!peer || peer.checkingMainnetHeaders) return NO;
@@ -1298,9 +1404,10 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
 
 - (void)peer:(BTPeer *)peer disconnectedWithError:(NSError *)error {
     [self.q addOperationWithBlock:^{
+        if ([self peerSessionStopped]) return;
         if (peer.feeProbe) {
             if (self.feeProbe == peer) {
-                if (peer.lacksBloomSupport) [self deferNonBloomPeer:peer];
+                if (peer.lacksBloomSupport) [self deferPeer:peer];
                 self.feeProbe = nil;
                 [self tryNextFeePeer];
             }
@@ -1308,6 +1415,9 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
         }
         // Peer equality uses the IP. A late close must not evict its replacement.
         BTPeer *current = [self.connectedPeers member:peer];
+        // A close can already be queued when stop detaches the delegate. A real failure
+        // pruned by removeDisconnectedPeers still has this manager as its delegate.
+        if (!current && peer.delegate != self) return;
         if (current && current != peer) {
             // Only retire roles held by this instance. The new peer must finish its own handshake.
             if (self.refreshingStandby == peer) self.refreshingStandby = nil;
@@ -1318,9 +1428,12 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
             }
             return;
         }
-        if (peer.lacksBloomSupport && self.running && !self.disconnectingPeers) [self deferNonBloomPeer:peer];
+        // Both DNS stages share this attempt, even if the second reply outlasts the cooldown.
+        if (peer.connectionFailed) [self excludeFailedPeer:peer];
+        if (peer.lacksBloomSupport || peer.connectionInterrupted) [self deferPeer:peer];
         if (error == nil) {
-            [self peerNetworkError:peer];
+            // A local close pruned before stop may arrive after restart, before its replacement.
+            if (current || peer.connectionFailed) [self peerNetworkError:peer];
         } else if ([error.domain isEqual:@"bitheri"] && error.code == ERR_PEER_TIMEOUT_CODE) {
             if (peer.peerConnectedCnt > MAX_FAILED_COUNT) {
                 // Failed too many times, we don't want to play with it any more.
@@ -1372,11 +1485,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
                 [self scheduleForegroundRefill];
                 return;
             }
-            [self scheduleReconnect];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [[NSNotificationCenter defaultCenter] postNotificationName:BTPeerManagerSyncFailedNotification
-                                                                    object:nil userInfo:error ? @{@"error" : error} : nil];
-            });
+            [self scheduleReconnectWithError:error];
         } else {
             [self reconnect];
         }
@@ -1490,7 +1599,7 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
                 return NO;
             }
             if (![block matchesHistoricalHash:expected atHeight:height + 1]) {
-                [peer disconnectPeer];
+                [peer disconnectForFailure];
                 return NO;
             }
         }
@@ -1558,6 +1667,11 @@ NSString *const BITHERI_DONE_SYNC_FROM_SPV = @"bitheri_done_sync_from_spv";
                     [[NSNotificationCenter defaultCenter] postNotificationName:BTPeerManagerSyncFinishedNotification object:nil];
                 }
             });
+        } else if (![self peerSessionStopped] && relayedCount == headers.count && peer == self.downloadPeer && peer.synchronising &&
+                   !peer.checkingMainnetHeaders && !self.doneSyncFromSPV) {
+            // Keep at most one wallet batch in flight while SQLite catches up.
+            BTBlock *first = headers.firstObject, *last = headers.lastObject;
+            [peer sendGetHeadersMessageWithLocators:@[last.blockHash, first.blockHash] andHashStop:nil];
         }
 
         if (oldLastBlockNo != self.lastBlockHeight) {

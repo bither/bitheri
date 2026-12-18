@@ -124,6 +124,19 @@
     }];
 }
 
+- (void)removePeers:(NSArray<BTPeer *> *)peers {
+    // A custom connection can share an IP with a cached public node on another port.
+    [BTDatabaseManager.instance.getTxDbQueue inTransaction:^(FMDatabase *db, BOOL *rollback) {
+        for (BTPeer *peer in peers) {
+            if (![db executeUpdate:@"delete from peers where peer_address=? and peer_port=?",
+                    @(peer.peerAddress), @(peer.peerPort)]) {
+                *rollback = YES;
+                return;
+            }
+        }
+    }];
+}
+
 - (void)connectFail:(uint)address; {
     [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
         NSString *sql = @"select count(0) cnt from peers where peer_address=? and peer_connected_cnt=?";

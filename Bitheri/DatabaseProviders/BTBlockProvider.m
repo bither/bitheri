@@ -103,15 +103,25 @@
 
 // Older wallets retain the current difficulty boundary and usually the preceding one.
 - (BTBlock *)getSPVBlockForHeight:(uint32_t)height {
+    return [self getSPVBlockForHeight:height readFailed:NULL];
+}
+
+- (BTBlock *)getSPVBlockForHeight:(uint32_t)height readFailed:(BOOL *)readFailed {
+    if (readFailed) *readFailed = NO;
     uint32_t start = height - height % BLOCK_DIFFICULTY_INTERVAL;
     if (start < BLOCK_DIFFICULTY_INTERVAL) return nil;
     __block BTBlock *block = nil;
+    __block BOOL failed = YES;
     [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
         FMResultSet *rs = [db executeQuery:@"select * from blocks where is_main=1 and block_no in (?,?) and block_no>0 "
                            "order by block_no asc limit 1", @(start - BLOCK_DIFFICULTY_INTERVAL), @(start)];
-        if ([rs next]) block = [self format:rs];
+        if (!rs) return;
+        NSError *error = nil;
+        if ([rs nextWithError:&error]) block = [self format:rs];
+        failed = error != nil;
         [rs close];
     }];
+    if (readFailed) *readFailed = failed;
     return block;
 }
 

@@ -467,14 +467,18 @@
 
             // insert outs and get the out\'s addresses
             for (BTOut *outItem in txItem.outs) {
-                sql = @"insert or replace into outs(tx_hash,out_sn,out_script,out_value,out_status,out_address,hd_account_id) values(?,?,?,?,?,?,?)";
+                // A late history page must not make an output spent by a live transaction available again.
+                BOOL available = outItem.outStatus == unspent || outItem.outStatus == reloadUnspent;
+                sql = @"insert or replace into outs(tx_hash,out_sn,out_script,out_value,out_status,out_address,hd_account_id) "
+                       "values(?,?,?,?,case when ? and exists (select 1 from ins where prev_tx_hash=?1 and prev_out_sn=?2) "
+                       "then ? else ? end,?,?)";
                 NSNumber *hdAccountId = nil;
                 if (outItem.hdAccountId > -1) {
                     hdAccountId = @(outItem.hdAccountId);
                 }
                 success = [db executeUpdate:sql, [NSString base58WithData:outItem.txHash]
                         , @(outItem.outSn), [NSString base58WithData:outItem.outScript]
-                        , @(outItem.outValue), @(outItem.outStatus)
+                        , @(outItem.outValue), @(available), @(spent), @(outItem.outStatus)
                         , outItem.outAddress, hdAccountId];
                 if (outItem.outAddress != nil) {
                     [addressesTxsRels addObject:@[outItem.outAddress, txItem.txHash]];

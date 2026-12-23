@@ -499,6 +499,10 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
         });
     };
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        if (self.restoringTip != snapshot) {
+            finish(NO);
+            return;
+        }
         [BTPeer restoreMainnetHeaders];
         NSMutableOrderedSet *peers = [NSMutableOrderedSet orderedSetWithArray:[self getPeersFromCustomPeer]];
         [peers addObjectsFromArray:[[BTPeerProvider instance] getPeersWithLimit:3]];
@@ -516,12 +520,18 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
     }
     BTPeer *peer = candidates.nextObject;
     if (peer) {
-        [peer verifyRestoredTip:tip checkpoint:checkpoint completion:^(BOOL verified) {
+        [peer verifyRestoredTip:tip checkpoint:checkpoint shouldContinue:^BOOL{
+            return self.restoringTip == tip;
+        } completion:^(BOOL verified) {
             if (verified) completion(YES);
             else [self verifyRestoredTip:tip checkpoint:checkpoint candidates:candidates tryDNS:tryDNS completion:completion];
         }];
     } else if (tryDNS) {
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            if (tip != self.restoringTip) {
+                completion(NO);
+                return;
+            }
             NSArray *peers = [self peersFromDNSWithBloom:NO];
             NSArray *fallback = [peers subarrayWithRange:NSMakeRange(0, MIN(peers.count, 3))];
             [self verifyRestoredTip:tip checkpoint:checkpoint candidates:fallback.objectEnumerator tryDNS:NO completion:completion];
@@ -844,6 +854,8 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
 
 - (void)stop {
     @synchronized (self) {
+        // A restored wallet can be proving its tip before the regular peer session starts.
+        self.restoringTip = nil;
         if (!self.running) return;
         DDLogDebug(@"peer manager stop");
         // An immediate restart must not reuse the previous session's peers for sending.
@@ -897,8 +909,14 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
     }
 }
 
+- (void)afterPendingPeerTasks:(dispatch_block_t)completion {
+    // Never block the caller or run wallet reload inside the queue it checks for idleness.
+    NSBlockOperation *reload = [NSBlockOperation blockOperationWithBlock:completion];
+    for (NSOperation *pending in self.q.operations) [reload addDependency:pending];
+    [[NSOperationQueue new] addOperation:reload];
+}
+
 - (void)clearPeers {
-    self.restoringTip = nil;
     [self stop];
     [[BTPeerProvider instance] recreate];
 }

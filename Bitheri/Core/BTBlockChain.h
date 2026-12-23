@@ -27,14 +27,22 @@
 @property(nonatomic, strong) NSMutableDictionary *singleBlocks;
 @property(nonatomic, strong, readonly) BTBlock *lastBlock;
 @property(atomic, strong, readonly) BTBlock *spvCheckpoint;
+// The existing wallet tip itself was verified at the checkpoint height.
+@property(atomic, readonly) BOOL restoredAtCheckpoint;
 
 
 + (instancetype)instance;
+
+// Apply an already loaded SQLite snapshot only if the startup tip is still missing.
+- (BOOL)restoreMissingTipFromChain:(BTBlockChain *)stored;
 
 + (BOOL)isValidSPVBlock:(BTBlock *)block;
 - (BOOL)addSPVBlock:(BTBlock *)block;
 // Set a starting point for an existing wallet without moving or replacing its SQLite tip.
 - (BOOL)useSPVCheckpoint:(BTBlock *)block;
+// For a missing boundary or a tip at the boundary, after a peer proves the exact tip.
+// The caller checks local history before applying this proof. No SQLite reads here.
+- (BOOL)useSPVCheckpoint:(BTBlock *)block forVerifiedTip:(BTBlock *)tip;
 - (BOOL)correctInitialBlock:(BTBlock *)confirmed;
 
 - (BTBlock *)getBlock:(NSData *)blockHash;

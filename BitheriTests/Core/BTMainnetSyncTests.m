@@ -1,5 +1,6 @@
 #import <XCTest/XCTest.h>
 #import <objc/runtime.h>
+#import <sqlite3.h>
 #import "BTPeerManager.h"
 #import "BTBloomFilter.h"
 #import "BTPeerProvider.h"
@@ -86,6 +87,9 @@ static SyntheticSyncHeader *syncHeader(uint32_t index, NSData *parent, uint32_t 
 }
 
 @interface BTPeerManager (MainnetTests)
+- (void)verifyRestoredTip:(BTBlock *)tip checkpoint:(BTBlock *)checkpoint
+               candidates:(NSEnumerator *)candidates tryDNS:(BOOL)tryDNS
+               completion:(void (^)(BOOL))completion;
 - (void)announceTransaction:(BTTx *)transaction;
 - (void)expireAnnouncement:(NSData *)hash participants:(NSHashTable<BTPeer *> *)participants;
 - (void)removeConfirmedTransactionsInBlocks:(NSArray<BTBlock *> *)blocks;
@@ -164,6 +168,7 @@ static SyntheticSyncHeader *syncHeader(uint32_t index, NSData *parent, uint32_t 
 @interface RestoreHeaderTestPeer : BTPeer
 @property(copy) NSArray *locators;
 @property(copy) NSData *stopHash;
+@property(strong) NSOutputStream *memoryStream;
 @end
 
 @implementation RestoreHeaderTestPeer
@@ -172,6 +177,11 @@ static SyntheticSyncHeader *syncHeader(uint32_t index, NSData *parent, uint32_t 
     [super disconnectWithError:error];
 }
 - (void)connectPeer {
+    if (self.memoryStream) {
+        [self.memoryStream open];
+        [self setValue:self.memoryStream forKey:@"outputStream"];
+        [self setValue:[NSMutableData data] forKey:@"outputBuffer"];
+    }
     [self setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
     [self setValue:@(BTPeerStatusConnecting) forKey:@"status"];
     [self setValue:@YES forKey:@"sentVerAck"];
@@ -180,6 +190,7 @@ static SyntheticSyncHeader *syncHeader(uint32_t index, NSData *parent, uint32_t 
 - (void)sendHeadersRequest:(NSArray *)locators stop:(NSData *)hashStop {
     self.locators = locators;
     self.stopHash = hashStop;
+    if (self.memoryStream) [super sendHeadersRequest:locators stop:hashStop];
 }
 @end
 
@@ -1909,6 +1920,29 @@ static const uint32_t fixtureHeight = 977760;
     }];
 }
 
+- (void)testManualReloadRunsAfterQueuedWritesAndStopOutsidePeerQueue {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    manager.running = YES;
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    queue.suspended = YES;
+    __block BOOL written = NO;
+    [queue addOperationWithBlock:^{ written = YES; }];
+    [manager stop];
+    XCTAssertFalse(manager.running);
+    XCTAssertGreaterThan(manager.waitingTaskCount, 0);
+    XCTestExpectation *done = [self expectationWithDescription:@"ready for wallet reload"];
+    [manager afterPendingPeerTasks:^{
+        XCTAssertTrue(written);
+        XCTAssertFalse(manager.running);
+        XCTAssertFalse(NSThread.isMainThread);
+        XCTAssertNotEqual(NSOperationQueue.currentQueue, queue);
+        XCTAssertEqual(manager.waitingTaskCount, 0);
+        [done fulfill];
+    }];
+    queue.suspended = NO;
+    [self waitForExpectations:@[done] timeout:3];
+}
+
 - (void)testStopPreservesCachedPeersAndReleasesSession {
     DiscoveryTestManager *manager = [DiscoveryTestManager new];
     [self isolatePeerCache];
@@ -2979,11 +3013,71 @@ static const uint32_t fixtureHeight = 977760;
     XCTAssertNil(peer.verifiedTipHash);
 }
 
-- (void)testRestoredTipBeforeCheckpointNeedsTheWholeProof {
+- (void)testStopBeforeManagerStartupPreventsRestoredTipFallback {
+    HeaderTestManager *manager = [HeaderTestManager new];
+    BTBlock *tip = [self blockAtIndex:1];
+    [manager setValue:tip forKey:@"restoringTip"];
+    XCTAssertFalse(manager.running);
+    [manager stop];
+    // A failed peer can still deliver its callback after the wallet has stopped.
+    RestoreHeaderTestPeer *fallback = [RestoreHeaderTestPeer new];
+    __block NSNumber *result = nil;
+    [manager verifyRestoredTip:tip checkpoint:[self blockAtIndex:0]
+                    candidates:@[fallback].objectEnumerator tryDNS:NO
+                    completion:^(BOOL ok) { result = @(ok); }];
+    XCTAssertEqualObjects(result, @NO);
+    XCTAssertNil(fallback.locators);
+}
+
+- (BTBlock *)tipTwoBlocksBeforeCheckpoint {
     NSData *header = @"006004202977e20194afe0154b3fe0dcacc1a83b384922fde93901000000000000000000792e3f33b3eb2148b0d81dbfe3e0f4470caa9486a383e7392f801976582b30efd410096b7316021739bb7daf".hexToData;
-    NSData *parent = @"00a0222b68b380b8c9473836856bf560d6d333ef6d6c7246bc4301000000000000000000c6fb5e4d9aa5508e827ec48469e34d6399f9e595cc08656e25613bb3f8f604d72f12096b73160217ef39e48c".hexToData;
     BTBlock *tip = [BTBlock blockWithMessage:header];
     tip.blockNo = fixtureHeight - 2;
+    return tip;
+}
+
+- (NSData *)checkpointParentHeader {
+    return @"00a0222b68b380b8c9473836856bf560d6d333ef6d6c7246bc4301000000000000000000c6fb5e4d9aa5508e827ec48469e34d6399f9e595cc08656e25613bb3f8f604d72f12096b73160217ef39e48c".hexToData;
+}
+
+- (void)testStoppedRestoreCannotSendAnotherHeaderPage {
+    for (NSNumber *stop in @[@NO, @YES]) {
+        HeaderTestManager *manager = [HeaderTestManager new];
+        BTBlock *tip = self.tipTwoBlocksBeforeCheckpoint;
+        [manager setValue:tip forKey:@"restoringTip"];
+        RestoreHeaderTestPeer *peer = [RestoreHeaderTestPeer new];
+        peer.memoryStream = [NSOutputStream outputStreamToMemory];
+        __block NSNumber *result = nil;
+        [manager verifyRestoredTip:tip checkpoint:[self blockAtIndex:0]
+                        candidates:@[peer].objectEnumerator tryDNS:NO
+                        completion:^(BOOL ok) { result = @(ok); }];
+        [self drainPeerLoop];
+        NSUInteger before = [[peer.memoryStream propertyForKey:NSStreamDataWrittenToMemoryStreamKey] length];
+        XCTAssertGreaterThan(before, 0u);
+        if (stop.boolValue) {
+            // This write was enqueued before the stop and has not reached the stream yet.
+            [peer sendHeadersRequest:peer.locators stop:peer.stopHash];
+            [manager stop];
+        }
+        [peer acceptMessage:[self wireHeaders:@[self.checkpointParentHeader]] type:MSG_HEADERS];
+        [self drainPeerLoop];
+        [self drainPeerLoop];
+        NSUInteger after = [[peer.memoryStream propertyForKey:NSStreamDataWrittenToMemoryStreamKey] length];
+        if (stop.boolValue) {
+            XCTAssertEqual(after, before);
+            XCTAssertEqualObjects(result, @NO);
+        } else {
+            XCTAssertGreaterThan(after, before);
+            XCTAssertNil(result);
+        }
+        [peer disconnectPeer];
+        [peer.memoryStream close];
+    }
+}
+
+- (void)testRestoredTipBeforeCheckpointNeedsTheWholeProof {
+    BTBlock *tip = self.tipTwoBlocksBeforeCheckpoint;
+    NSData *parent = self.checkpointParentHeader;
     for (NSNumber *valid in @[@NO, @YES]) {
         RestoreHeaderTestPeer *peer = [RestoreHeaderTestPeer new];
         __block NSNumber *result = nil;
@@ -3708,6 +3802,8 @@ static const uint32_t fixtureHeight = 977760;
 }
 
 - (void)testNewSPVBoundaryStartsPeerProofAndResumesInsideFirstPeriod {
+    // Bind the previous period first, even if an earlier run cached the next period.
+    [[self startPeerAtHeight:fixtureHeight] disconnectPeer];
     NSArray *headers = self.nextPeriodHeaders;
     NSData *first = headers.firstObject, *second = headers.lastObject;
     BTBlock *seed = [BTBlock blockWithMessage:first];
@@ -3866,6 +3962,164 @@ static const uint32_t fixtureHeight = 977760;
     XCTAssertEqual([chain relayedBlocks:@[boundary] registerMatches:nil], 1);
     XCTAssertEqual(chain.lastBlock.blockNo, fixtureHeight);
     XCTAssertFalse([[self blockAtIndex:0] verifyDifficultyFromPreviousBlock:tip andTransitionTime:0]);
+}
+
+- (void)testCheckpointLookupDistinguishesMissingRowsFromFailedReads {
+    [self isolatePeerCache];
+    BTBlockProvider *provider = BTBlockProvider.instance;
+    BTBlock *seed = [self blockAtIndex:0];
+    BOOL failed = YES;
+    XCTAssertNil([provider getSPVBlockForHeight:seed.blockNo readFailed:&failed]);
+    XCTAssertFalse(failed);
+
+    [provider addBlock:seed];
+    XCTAssertEqualObjects([provider getSPVBlockForHeight:seed.blockNo readFailed:&failed].blockHash, seed.blockHash);
+    XCTAssertFalse(failed);
+    XCTAssertEqualObjects([provider getSPVBlockForHeight:seed.blockNo].blockHash, seed.blockHash);
+
+    [BTDatabaseManager.instance.getTxDbQueue inDatabase:^(FMDatabase *db) {
+        XCTAssertTrue([db executeUpdate:@"alter table blocks rename to unavailable_blocks"]);
+    }];
+    XCTAssertNil([provider getSPVBlockForHeight:seed.blockNo readFailed:&failed]);
+    XCTAssertTrue(failed);
+}
+
+- (void)testSingleBoundaryDistinguishesVerifiedRestoreFromFreshSeed {
+    [self isolatePeerCache];
+    NSString *key = @"bitheri.mainnet.spvCheckpoint.v1";
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    id original = [defaults objectForKey:key];
+    [self addTeardownBlock:^{ [defaults setObject:original forKey:key]; }];
+    [defaults removeObjectForKey:key];
+
+    BTBlockChain *missingTip = [BTBlockChain new];
+    XCTAssertNil(missingTip.lastBlock);
+    BTBlock *seed = [self blockAtIndex:0];
+    XCTAssertTrue([[BTBlockChain new] addSPVBlock:seed]);
+    XCTAssertEqual([defaults dataForKey:key].length, 116u);
+    XCTAssertFalse([BTBlockChain new].restoredAtCheckpoint);
+
+    // A backup keeps SQLite but can lose its checkpoint preference.
+    [defaults removeObjectForKey:key];
+    BTBlockChain *restored = [BTBlockChain new];
+    XCTAssertTrue([restored useSPVCheckpoint:seed forVerifiedTip:restored.lastBlock]);
+    XCTAssertEqual([defaults dataForKey:key].length, 152u);
+    XCTAssertTrue([BTBlockChain new].restoredAtCheckpoint);
+    XCTAssertTrue([missingTip restoreMissingTipFromChain:[BTBlockChain new]]);
+    XCTAssertEqualObjects(missingTip.lastBlock.blockHash, seed.blockHash);
+    XCTAssertEqualObjects(missingTip.spvCheckpoint.blockHash, seed.blockHash);
+    XCTAssertTrue(missingTip.restoredAtCheckpoint);
+    BTBlock *next = [self blockAtIndex:1];
+    [BTBlockProvider.instance addBlock:next];
+    BTBlockChain *later = [BTBlockChain new];
+    XCTAssertEqualObjects(later.lastBlock.blockHash, next.blockHash);
+    XCTAssertFalse([later restoreMissingTipFromChain:restored]);
+    XCTAssertEqualObjects(later.lastBlock.blockHash, next.blockHash);
+    [BTBlockProvider.instance removeBlock:next.blockHash];
+    [BTBlockProvider.instance removeBlock:seed.blockHash];
+    XCTAssertFalse([missingTip restoreMissingTipFromChain:[BTBlockChain new]]);
+    XCTAssertEqualObjects(missingTip.lastBlock.blockHash, seed.blockHash);
+    XCTAssertFalse([BTBlockChain new].restoredAtCheckpoint);
+}
+
+static int countRestoreStatements(unsigned mask, void *context, void *statement, void *sql) {
+    (*(NSUInteger *)context)++;
+    return 0;
+}
+
+- (void)testApplyingVerifiedTipDoesNotQuerySQLite {
+    [self isolatePeerCache];
+    NSString *key = @"bitheri.mainnet.spvCheckpoint.v1";
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    id original = [defaults objectForKey:key];
+    [self addTeardownBlock:^{ [defaults setObject:original forKey:key]; }];
+    [defaults removeObjectForKey:key];
+
+    BTBlock *seed = [self blockAtIndex:0], *tip = [self blockAtIndex:1];
+    [BTBlockProvider.instance addBlock:tip];
+    BTBlockChain *chain = [BTBlockChain new];
+    FMDatabaseQueue *queue = BTDatabaseManager.instance.getTxDbQueue;
+    __block NSUInteger queries = 0;
+    [queue inDatabase:^(FMDatabase *db) {
+        XCTAssertEqual(sqlite3_trace_v2(db.sqliteHandle, SQLITE_TRACE_STMT, countRestoreStatements, &queries), SQLITE_OK);
+    }];
+    @try {
+        XCTAssertTrue([chain useSPVCheckpoint:seed forVerifiedTip:tip]);
+        XCTAssertEqual(queries, 0u);
+    } @finally {
+        [queue inDatabase:^(FMDatabase *db) { sqlite3_trace_v2(db.sqliteHandle, 0, NULL, NULL); }];
+    }
+    XCTAssertEqual([defaults dataForKey:key].length, 152u);
+    XCTAssertEqualObjects([BTBlockChain new].spvCheckpoint.blockHash, seed.blockHash);
+}
+
+- (void)testVerifiedPartialBackupRequiresItsOriginalTipAndContiguousSuccessors {
+    [self isolatePeerCache];
+    NSString *key = @"bitheri.mainnet.spvCheckpoint.v1";
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    id original = [defaults objectForKey:key];
+    [self addTeardownBlock:^{ [defaults setObject:original forKey:key]; }];
+    [defaults removeObjectForKey:key];
+
+    BTBlock *seed = [self blockAtIndex:0], *first = [self blockAtIndex:1], *next = [self blockAtIndex:2];
+    BTBlockProvider *provider = BTBlockProvider.instance;
+    [provider addBlock:first];
+    BTBlockChain *chain = [BTBlockChain new];
+    XCTAssertTrue([chain useSPVCheckpoint:seed]);
+    XCTAssertEqual([defaults dataForKey:key].length, 116u);
+    chain = [BTBlockChain new];
+    XCTAssertNil(chain.spvCheckpoint); // An old record with no matching local boundary still needs proof.
+    XCTAssertFalse([chain useSPVCheckpoint:seed forVerifiedTip:next]);
+    XCTAssertTrue([chain useSPVCheckpoint:seed forVerifiedTip:first]);
+    XCTAssertEqualObjects([BTBlockChain new].spvCheckpoint.blockHash, seed.blockHash);
+
+    [provider addBlock:next];
+    XCTAssertEqualObjects([BTBlockChain new].spvCheckpoint.blockHash, seed.blockHash);
+    NSData *record = [defaults dataForKey:key];
+    XCTAssertEqual(record.length, 152u);
+    // Truncating a restore record to the old length cannot turn it into a valid checkpoint.
+    for (NSNumber *size in @[@116, @151]) {
+        [defaults setObject:[record subdataWithRange:NSMakeRange(0, size.unsignedIntegerValue)] forKey:key];
+        XCTAssertNil([BTBlockChain new].spvCheckpoint);
+    }
+    NSMutableData *damaged = record.mutableCopy;
+    [damaged resetBytesInRange:NSMakeRange(record.length - 32, 32)];
+    [defaults setObject:damaged forKey:key];
+    XCTAssertNil([BTBlockChain new].spvCheckpoint);
+    [defaults setObject:record forKey:key];
+    [provider removeBlock:first.blockHash];
+    XCTAssertNil([BTBlockChain new].spvCheckpoint);
+}
+
+- (void)testPartialBackupPastCheckpointPeriodRequiresMatchingProofForNextRetarget {
+    // The new period had fewer than six confirmations when the wallet was restored.
+    uint32_t interval = BLOCK_DIFFICULTY_INTERVAL;
+    HeaderTestPeer *peer = [self peersVerifyingCount:2 * interval + 1 connections:1].firstObject;
+    BTBlock *seed = BTBlockChain.instance.spvCheckpoint;
+    HeaderBatchChain *chain = [HeaderBatchChain new];
+    [chain setValue:seed forKey:@"spvCheckpoint"];
+    chain.stored = [NSMutableDictionary dictionary];
+    BTBlock *parent = seed;
+    for (uint32_t i = 1; i < 2 * interval; i++) @autoreleasepool {
+        parent = syncHeader(i, parent.blockHash, 0);
+        parent.blockNo = seed.blockNo + i;
+        // The first saved block is one past the missing period start.
+        if (i > interval) chain.stored[parent.blockHash] = parent;
+    }
+    [chain setValue:parent forKey:@"lastBlock"];
+    BTBlock *next = syncHeader(2 * interval, parent.blockHash, 0);
+    XCTAssertEqualObjects(next.blockHash, peer.verifiedTipHash);
+    BTBlock *other = syncHeader(2 * interval, parent.blockHash, 1);
+    XCTAssertEqual([chain relayedBlocks:@[other] registerMatches:nil], 0);
+    BTBlock *differentSeed = syncHeader(0, nil, 1);
+    differentSeed.blockNo = seed.blockNo;
+    [chain setValue:differentSeed forKey:@"spvCheckpoint"];
+    XCTAssertEqual([chain relayedBlockHeadersForMainChain:@[next]], 0);
+    [chain setValue:seed forKey:@"spvCheckpoint"];
+    XCTAssertEqual([chain relayedBlocks:@[next] registerMatches:nil], 1);
+    [chain.stored removeObjectForKey:next.blockHash];
+    [chain setValue:parent forKey:@"lastBlock"];
+    XCTAssertEqual([chain relayedBlockHeadersForMainChain:@[next]], 1);
 }
 
 - (void)testPartialBackupUsesTheVerifiedCheckpointTimeForTheNextRetarget {
@@ -4516,6 +4770,62 @@ static const uint32_t fixtureHeight = 977760;
         }];
         XCTAssertTrue(completed);
     }
+}
+
+- (void)testHistoryRefreshKeepsLiveSpendOutOfAddressAndHDInputs {
+    [self withTestHDAccount:^(SegwitTestAccount *account, FMDatabaseQueue *queue) {
+        BTTxProvider *provider = [BTTxProvider instance];
+        BTHDAccountAddressProvider *hd = [BTHDAccountAddressProvider instance];
+        NSString *address = @"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3";
+        BTTx *receipt = [BTTx new];
+        receipt.txHash = @"01".hexToData.SHA256_2;
+        receipt.blockNo = 100;
+        [receipt addOutputAddress:address amount:2000];
+        [receipt addOutputAddress:address amount:10000];
+        for (BTOut *out in receipt.outs) {
+            out.hdAccountId = 1;
+            out.outStatus = reloadUnspent;
+        }
+        [provider addTxs:@[receipt]];
+        XCTAssertEqual([provider getConfirmedBalanceWithAddress:address], 12000u);
+
+        BTTx *payment = [BTTx new];
+        payment.txHash = @"02".hexToData.SHA256_2;
+        [payment addInputHash:receipt.txHash index:1 script:nil];
+        [payment addOutputAddress:@"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa" amount:9300];
+        XCTAssertTrue([provider saveTransaction:payment]);
+        XCTAssertEqual([provider getConfirmedBalanceWithAddress:address], 2000u);
+
+        // A response requested before the live spend can arrive afterwards, even more than once.
+        for (NSNumber *status in @[@(reloadUnspent), @(unspent), @(reloadSpent), @(spent)]) {
+            [(BTOut *)receipt.outs[1] setOutStatus:status.intValue];
+            [provider addTxs:@[receipt]];
+            XCTAssertEqual([provider getOutByTxHash:receipt.txHash andOutSn:1].outStatus,
+                           status.intValue == reloadSpent ? reloadSpent : spent);
+            XCTAssertEqual([provider getOutByTxHash:receipt.txHash andOutSn:0].outStatus, reloadUnspent);
+            XCTAssertTrue([provider isExist:payment.txHash]);
+            XCTAssertEqual([provider getConfirmedBalanceWithAddress:address], 2000u);
+            XCTAssertEqual([provider getUnspendTxWithAddress:address].count, 1u);
+            XCTAssertEqual([hd getHDAccountConfirmedBalance:1], 2000u);
+            NSArray<BTOut *> *available = [hd getUnspendOutByHDAccount:1];
+            XCTAssertEqual(available.count, 1u);
+            XCTAssertEqual(available.firstObject.outSn, 0u);
+        }
+        // If the input lookup is unavailable, a stale response must leave the spent output alone.
+        [(BTOut *)receipt.outs[1] setOutStatus:reloadUnspent];
+        [queue inDatabase:^(FMDatabase *db) {
+            XCTAssertTrue([db executeUpdate:@"alter table ins rename to unavailable_ins"]);
+        }];
+        [provider addTxs:@[receipt]];
+        [queue inDatabase:^(FMDatabase *db) {
+            XCTAssertTrue([db executeUpdate:@"alter table unavailable_ins rename to ins"]);
+        }];
+        XCTAssertEqual([provider getOutByTxHash:receipt.txHash andOutSn:1].outStatus, spent);
+        [provider remove:payment.txHash];
+        [provider addTxs:@[receipt]];
+        XCTAssertEqual([provider getConfirmedBalanceWithAddress:address], 12000u);
+        XCTAssertEqual([hd getUnspendOutByHDAccount:1].count, 2u);
+    }];
 }
 
 - (void)testWalletReceiptRollsBackIfOutputWriteFails {

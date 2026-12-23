@@ -69,6 +69,9 @@
 
 - (void)stop;
 
+// Run off the peer queue once the writes and cleanup already queued at stop finish.
+- (void)afterPendingPeerTasks:(dispatch_block_t)completion;
+
 - (void)clearPeers;
 - (void)clearPeerAndRestart;
 @property(atomic, strong, readonly) BTBlock *pendingHeightCheck;

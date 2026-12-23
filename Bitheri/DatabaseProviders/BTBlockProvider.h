@@ -34,6 +34,8 @@
 
 - (BTBlock *)getLastBlock;
 - (BTBlock *)getSPVBlockForHeight:(uint32_t)height;
+// A successful lookup can still return nil for a partial backup.
+- (BTBlock *)getSPVBlockForHeight:(uint32_t)height readFailed:(BOOL *)readFailed;
 
 - (BTBlock *)getLastOrphanBlock;
 

@@ -134,6 +134,8 @@ typedef enum {
 - (void)awaitBlockAfterHeight:(uint32_t)height;
 - (NSData *)verifiedTipHash;
 - (NSData *)verifiedWorkAtHeight:(uint32_t)height;
+// For a restored wallet missing the start of the previous difficulty period.
++ (uint32_t)verifiedTransitionTimeForBlock:(BTBlock *)block checkpoint:(BTBlock *)checkpoint;
 - (NSComparisonResult)compareChainWork:(BTPeer *)peer;
 - (BOOL)hasBestVerifiedWork;
 - (BOOL)agreesWithCachedTip:(BTBlock *)block;
@@ -146,6 +148,8 @@ typedef enum {
 // On a fresh peer, prove the stored tip using headers and close without joining wallet sync.
 - (void)verifyRestoredTip:(BTBlock *)tip completion:(void (^)(BOOL verified))completion;
 - (void)verifyRestoredTip:(BTBlock *)tip checkpoint:(BTBlock *)checkpoint completion:(void (^)(BOOL verified))completion;
+- (void)verifyRestoredTip:(BTBlock *)tip checkpoint:(BTBlock *)checkpoint
+          shouldContinue:(BOOL (^)(void))shouldContinue completion:(void (^)(BOOL verified))completion;
 
 - (void)connectPeer;
 

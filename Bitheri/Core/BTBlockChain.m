@@ -25,11 +25,15 @@
 #import "NSMutableData+Bitcoin.h"
 
 static NSString *const checkpointKey = @"bitheri.mainnet.spvCheckpoint.v1";
+// Height + header, optionally followed by the verified restore height and hash, then a checksum.
+static const NSUInteger checkpointSize = 4 + 80;
+static const NSUInteger restoreTipSize = 4 + 32;
 
 @interface BTBlockChain ()
 
 @property(nonatomic, strong) BTBlock *lastOrphan;
 @property(atomic, strong, readwrite) BTBlock *spvCheckpoint;
+@property(atomic, readwrite) BOOL restoredAtCheckpoint;
 @property(nonatomic) BOOL cleanedOldBlocks;
 
 @end
@@ -50,30 +54,70 @@ static NSString *const checkpointKey = @"bitheri.mainnet.spvCheckpoint.v1";
     if (!(self = [super init])) return nil;
 
     _singleBlocks = [NSMutableDictionary new];
-
     _lastBlock = [[BTBlockProvider instance] getLastBlock];
     _lastOrphan = [[BTBlockProvider instance] getLastOrphanBlock];
 
 #if !BITCOIN_TESTNET
     // Keep the API starting header even after SQLite prunes that difficulty period.
     NSData *record = [NSUserDefaults.standardUserDefaults dataForKey:checkpointKey];
-    if (_lastBlock && record.length == 116 && [[record subdataWithRange:NSMakeRange(0, 84)].SHA256_2
-                                               isEqual:[record subdataWithRange:NSMakeRange(84, 32)]]) {
+    BOOL hasRestoreTip = record.length == checkpointSize + restoreTipSize + 32;
+    NSUInteger size = hasRestoreTip ? checkpointSize + restoreTipSize : checkpointSize;
+    if (_lastBlock && record.length == size + 32 && [[record subdataWithRange:NSMakeRange(0, size)].SHA256_2
+                                               isEqual:[record subdataWithRange:NSMakeRange(size, 32)]]) {
         BTBlock *seed = [BTBlock blockWithMessage:[record subdataWithRange:NSMakeRange(4, 80)]];
         seed.blockNo = [record UInt32AtOffset:0];
         if ([BTBlockChain isValidSPVBlock:seed]) {
             BTBlock *stored = [[BTBlockProvider instance] getMainChainBlock:seed.blockHash];
             // A restored wallet may still be catching up to the API checkpoint.
-            BOOL outsideHistory = !stored && (seed.blockNo > _lastBlock.blockNo ||
+            BOOL outsideHistory = !stored && !hasRestoreTip && (seed.blockNo > _lastBlock.blockNo ||
                     _lastBlock.blockNo - seed.blockNo >= 2 * BLOCK_DIFFICULTY_INTERVAL);
-            if (outsideHistory || (stored.blockNo == seed.blockNo && [stored.toDataWithHash isEqual:seed.toDataWithHash])) {
+            BOOL restored = !stored && hasRestoreTip && [self matchesRestoredTipInRecord:record checkpoint:seed];
+            if (outsideHistory || restored || (stored.blockNo == seed.blockNo && [stored.toDataWithHash isEqual:seed.toDataWithHash])) {
                 _spvCheckpoint = seed;
+                _restoredAtCheckpoint = hasRestoreTip && [record UInt32AtOffset:checkpointSize] == seed.blockNo &&
+                        [[record subdataWithRange:NSMakeRange(checkpointSize + 4, 32)] isEqual:seed.blockHash];
             }
         }
     }
 #endif
-
     return self;
+}
+
+- (BOOL)restoreMissingTipFromChain:(BTBlockChain *)stored {
+    // No database calls or callbacks while holding the chain lock.
+    if (!stored.lastBlock) return NO;
+    @synchronized (self) {
+        if (_lastBlock) return NO;
+        _lastOrphan = stored->_lastOrphan;
+        _restoredAtCheckpoint = stored->_restoredAtCheckpoint;
+        _spvCheckpoint = stored->_spvCheckpoint;
+        _lastBlock = stored->_lastBlock;
+        return YES;
+    }
+}
+
+// Only a partial backup lacks a local boundary. Check the proven tip and any blocks
+// appended since then, without inserting a disconnected block into the wallet.
+- (BOOL)matchesRestoredTipInRecord:(NSData *)record checkpoint:(BTBlock *)seed {
+    uint32_t height = [record UInt32AtOffset:checkpointSize];
+    if (height <= seed.blockNo || height > _lastBlock.blockNo ||
+        _lastBlock.blockNo - seed.blockNo >= 2 * BLOCK_DIFFICULTY_INTERVAL ||
+        [[BTBlockProvider instance] getSPVBlockForHeight:_lastBlock.blockNo]) return NO;
+
+    NSData *expected = [record subdataWithRange:NSMakeRange(checkpointSize + 4, 32)];
+    NSUInteger count = _lastBlock.blockNo - height + 1;
+    NSArray *blocks = [self getBlocksWithLimit:count];
+    if (blocks.count != count) return NO;
+    BTBlock *previous = nil;
+    for (BTBlock *block in blocks.reverseObjectEnumerator) @autoreleasepool {
+        if (block.blockNo != height++ || block.blockPrev.length != 32 || block.blockRoot.length != 32 ||
+            ![block.toDataWithHash.SHA256_2 isEqual:block.blockHash] || !block.valid) return NO;
+        // A new difficulty boundary would have been found in SQLite above.
+        if (!previous && ![block.blockHash isEqual:expected]) return NO;
+        if (previous && (![block.blockPrev isEqual:previous.blockHash] || block.blockBits != previous.blockBits)) return NO;
+        previous = block;
+    }
+    return [previous.blockHash isEqual:_lastBlock.blockHash];
 }
 
 - (NSDictionary *)getMainChainFromBlocks:(NSArray *)blocks; {
@@ -159,6 +203,12 @@ static NSString *const checkpointKey = @"bitheri.mainnet.spvCheckpoint.v1";
             if (checkpoint.blockNo + BLOCK_DIFFICULTY_INTERVAL == block.blockNo &&
                 (i + 1 < BLOCK_DIFFICULTY_INTERVAL || [parent isEqual:checkpoint.blockHash]) &&
                 [BTBlockChain isValidSPVBlock:checkpoint]) return checkpoint.blockTime;
+#if !BITCOIN_TESTNET
+            // The six-confirmation checkpoint may predate the restored tip's period.
+            // Keep the normal difficulty check, using only the matching peer proof.
+            if (checkpoint && block.blockNo > checkpoint.blockNo + BLOCK_DIFFICULTY_INTERVAL)
+                return [BTPeer verifiedTransitionTimeForBlock:block checkpoint:checkpoint];
+#endif
         }
     }
     return ancestor.blockTime;
@@ -187,22 +237,35 @@ static NSString *const checkpointKey = @"bitheri.mainnet.spvCheckpoint.v1";
 #endif
 }
 
-- (void)saveSPVCheckpoint:(BTBlock *)block {
+- (void)saveSPVCheckpoint:(BTBlock *)block verifiedTip:(BTBlock *)tip {
     NSMutableData *record = [NSMutableData data];
     [record appendUInt32:block.blockNo];
     [record appendData:block.toDataWithHash];
+    // A verified one-block restore and a newly inserted seed otherwise look identical on restart.
+    BOOL atBoundary = tip.blockNo == block.blockNo && [tip.blockHash isEqual:block.blockHash];
+    if (atBoundary || (tip.blockNo > block.blockNo && tip.blockNo - block.blockNo < 2 * BLOCK_DIFFICULTY_INTERVAL)) {
+        [record appendUInt32:tip.blockNo];
+        [record appendData:tip.blockHash];
+    }
     [record appendData:record.SHA256_2];
     [NSUserDefaults.standardUserDefaults setObject:record forKey:checkpointKey];
+    self.restoredAtCheckpoint = atBoundary;
     self.spvCheckpoint = block;
 }
 
 - (BOOL)useSPVCheckpoint:(BTBlock *)block {
+    return [self useSPVCheckpoint:block forVerifiedTip:nil];
+}
+
+- (BOOL)useSPVCheckpoint:(BTBlock *)block forVerifiedTip:(BTBlock *)tip {
     if (![BTBlockChain isValidSPVBlock:block]) return NO;
     @synchronized (self) {
+        if (tip && (!tip.isMain || tip.blockNo != _lastBlock.blockNo || tip.blockHash.length != 32 ||
+                    ![tip.blockHash isEqual:_lastBlock.blockHash])) return NO;
         if (self.spvCheckpoint) {
             return self.spvCheckpoint.blockNo == block.blockNo && [self.spvCheckpoint.blockHash isEqual:block.blockHash];
         }
-        [self saveSPVCheckpoint:block];
+        [self saveSPVCheckpoint:block verifiedTip:tip];
         return YES;
     }
 }
@@ -219,7 +282,7 @@ static NSString *const checkpointKey = @"bitheri.mainnet.spvCheckpoint.v1";
             ![[BTBlockProvider instance] replaceInitialBlock:seed withBlock:confirmed]) return NO;
         confirmed.isMain = YES;
         _lastBlock = confirmed;
-        [self saveSPVCheckpoint:confirmed];
+        [self saveSPVCheckpoint:confirmed verifiedTip:nil];
         return YES;
     }
 }

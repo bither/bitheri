@@ -112,17 +112,18 @@ typedef NSArray<NSData *> BTHeaderChain;
 }
 @end
 
+static BTHeaderCache *mainnetCache;
+
 // Bind a probe before opening its socket. A delayed reply can only update its own cache.
 static BTHeaderCache *cacheForCheckpoint(BTBlock *checkpoint) {
-    static BTHeaderCache *cache;
     @synchronized ([BTPeer class]) {
         if (!checkpoint) return nil;
-        if (cache.height != checkpoint.blockNo || ![cache.checkpointHash isEqual:checkpoint.blockHash]) {
-            cache = [BTHeaderCache new];
-            cache.height = checkpoint.blockNo;
-            cache.checkpointHash = checkpoint.blockHash;
+        if (mainnetCache.height != checkpoint.blockNo || ![mainnetCache.checkpointHash isEqual:checkpoint.blockHash]) {
+            mainnetCache = [BTHeaderCache new];
+            mainnetCache.height = checkpoint.blockNo;
+            mainnetCache.checkpointHash = checkpoint.blockHash;
         }
-        return cache;
+        return mainnetCache;
     }
 }
 
@@ -232,6 +233,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     BOOL _readDeferred;
     BTBlock *_verifiedTip, *_restoredTip, *_probeCheckpoint;
     BTHeaderCache *_headerCache;
+    BOOL (^_restoreShouldContinue)(void);
     void (^_restoreCompletion)(BOOL);
     BOOL _restoredTipVerified;
     BTHeaderBuilder *_buildingHeaders;
@@ -330,6 +332,11 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
 }
 
 - (void)verifyRestoredTip:(BTBlock *)tip checkpoint:(BTBlock *)checkpoint completion:(void (^)(BOOL))completion {
+    [self verifyRestoredTip:tip checkpoint:checkpoint shouldContinue:nil completion:completion];
+}
+
+- (void)verifyRestoredTip:(BTBlock *)tip checkpoint:(BTBlock *)checkpoint
+          shouldContinue:(BOOL (^)(void))shouldContinue completion:(void (^)(BOOL))completion {
     if (self.status != BTPeerStatusDisconnected || _restoreCompletion || self.delegate) {
         completion(NO);
         return;
@@ -338,6 +345,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     _probeCheckpoint = checkpoint;
     _headerCache = cacheForCheckpoint(checkpoint);
     _restoredTip = tip;
+    _restoreShouldContinue = [shouldContinue copy];
     _restoreCompletion = [completion copy];
     [self connectPeer];
 }
@@ -392,6 +400,10 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     _bloomFilterSent = NO;
     // use a private serial queue for processing socket io
     dispatch_async(dispatch_queue_create(label.UTF8String, NULL), ^{
+        if (self->_restoreShouldContinue && !self->_restoreShouldContinue()) {
+            [self disconnectPeer];
+            return;
+        }
         CFReadStreamRef readStream = NULL;
         CFWriteStreamRef writeStream = NULL;
 
@@ -455,6 +467,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     if (_restoreCompletion) {
         void (^completion)(BOOL) = _restoreCompletion;
         _restoreCompletion = nil;
+        _restoreShouldContinue = nil;
         _restoredTip = nil;
         completion(_restoredTipVerified);
     }
@@ -998,6 +1011,24 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     return [records subdataWithRange:NSMakeRange(records.length - sizeof(BTVerifiedHeader), 32)];
 }
 
++ (uint32_t)verifiedTransitionTimeForBlock:(BTBlock *)block checkpoint:(BTBlock *)checkpoint {
+    // Read the immutable proof without switching caches or starting another probe.
+    BTHeaderChain *headers;
+    @synchronized ([BTPeer class]) {
+        if (mainnetCache.height != checkpoint.blockNo ||
+            ![mainnetCache.checkpointHash isEqual:checkpoint.blockHash]) return 0;
+        headers = mainnetCache.headers;
+    }
+    BTVerifiedHeader target, start;
+    uint32_t height = block.blockNo;
+    if (height < BLOCK_DIFFICULTY_INTERVAL || height % BLOCK_DIFFICULTY_INTERVAL ||
+        !getVerifiedHeader(headers, height, &target) || block.blockHash.length != 32 ||
+        memcmp(target.hash, block.blockHash.bytes, 32) || block.blockRoot.length != 32 ||
+        block.blockPrev.length != 32 || ![block.toDataWithHash.SHA256_2 isEqual:block.blockHash] ||
+        !getVerifiedHeader(headers, height - BLOCK_DIFFICULTY_INTERVAL, &start)) return 0;
+    return start.time;
+}
+
 - (NSData *)verifiedWorkAtHeight:(uint32_t)height {
     BTVerifiedHeader record;
     if (!getVerifiedHeader(self.verifiedHeaders, height, &record)) return nil;
@@ -1098,8 +1129,8 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
 #pragma mark - send
 
 - (BOOL)canExchangeMessages {
-    // Standalone restore probes have no manager. A stopped manager can restart
-    // before its queued disconnects run, but those old sockets stay unusable.
+    // A restore probe has no delegate. Its snapshot also guards queued and partial writes.
+    if (_restoreShouldContinue && !_restoreShouldContinue()) return NO;
     id<BTPeerDelegate> delegate = self.delegate;
     if ([delegate respondsToSelector:@selector(peerSessionStopped)] && [delegate peerSessionStopped]) return NO;
     return self.status != BTPeerStatusDisconnected;
@@ -1383,7 +1414,10 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
 
 - (void)processMessage:(NSData *)message type:(NSString *)type {
     @autoreleasepool {
-        if (![self canExchangeMessages]) return;
+        if (![self canExchangeMessages]) {
+            if (_restoreCompletion) [self disconnectPeer];
+            return;
+        }
         if ([type isEqual:MSG_FEEFILTER]) {
             [self acceptFeeFilterMessage:message];
             return;

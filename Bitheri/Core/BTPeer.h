@@ -124,9 +124,12 @@ typedef enum {
 - (instancetype)initWithAddress:(uint32_t)address port:(uint16_t)port timestamp:(NSTimeInterval)timestamp services:(uint64_t)services;
 
 @property(atomic, readonly) BOOL checkingMainnetHeaders;
+@property(atomic, readonly) NSTimeInterval lastVerifiedAdvance;
 @property(nonatomic, readonly) BTBlock *suggestedCheckpoint;
 - (void)refreshMainnetHeadersAfterHeight:(uint32_t)height;
 - (void)refreshMainnetHeadersAfterHeight:(uint32_t)height fromHistoricalAncestor:(BTBlock *)ancestor;
+- (void)recheckAnnouncedBlockAfterHeight:(uint32_t)height;
+- (void)resetRelayChecks;
 - (NSData *)historicalHashAtHeight:(uint32_t)height;
 - (BOOL)hasPendingBulkInventory;
 - (void)recordAcceptedBlocks:(NSArray *)blocks atHeight:(uint32_t)height;

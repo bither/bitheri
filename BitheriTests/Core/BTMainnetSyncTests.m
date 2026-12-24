@@ -100,6 +100,7 @@ static SyntheticSyncHeader *syncHeader(uint32_t index, NSData *parent, uint32_t 
 - (BTPeer *)feeStandby;
 - (void)feeSearchActivityChanged:(NSNotification *)notification;
 - (void)checkInitialHeightFromPeer:(BTPeer *)peer;
+- (void)syncTimeout;
 - (void)scheduleSyncTimeoutAfter:(NSTimeInterval)delay;
 - (void)syncStopped:(BOOL)notify;
 - (BOOL)hasLocalTipForPeer:(BTPeer *)peer;
@@ -121,6 +122,7 @@ static SyntheticSyncHeader *syncHeader(uint32_t index, NSData *parent, uint32_t 
 @property(strong) BTBlockChain *walletChain;
 @property(copy) NSArray *locators;
 @property NSUInteger requests;
+@property NSTimeInterval headerTime;
 @property BOOL closed;
 @property BOOL requestedMempool;
 @property(copy) NSData *announcedHash;
@@ -3279,14 +3281,24 @@ static const uint32_t fixtureHeight = 977760;
     [self checkHistoricalReplayWithStaleTip:NO];
 }
 
-- (void)checkHistoricalReplayWithStaleTip:(BOOL)onFork {
+- (NSArray<NSData *> *)historicalHeadersToCheckpoint {
     // Real headers immediately preceding our checkpoint at 977760.
     NSData *first = @"006004202977e20194afe0154b3fe0dcacc1a83b384922fde93901000000000000000000792e3f33b3eb2148b0d81dbfe3e0f4470caa9486a383e7392f801976582b30efd410096b7316021739bb7daf".hexToData;
     NSData *second = @"00a0222b68b380b8c9473836856bf560d6d333ef6d6c7246bc4301000000000000000000c6fb5e4d9aa5508e827ec48469e34d6399f9e595cc08656e25613bb3f8f604d72f12096b73160217ef39e48c".hexToData;
-    BTBlock *replacement = [BTBlock blockWithMessage:first], *successor = [BTBlock blockWithMessage:second];
-    BTBlock *base = [[BTBlock alloc] initWithBlockNo:977757 blockHash:replacement.blockPrev blockRoot:nil
+    return @[first, second, self.headers.firstObject];
+}
+
+- (BTBlock *)historicalBaseBefore:(BTBlock *)replacement {
+    return [[BTBlock alloc] initWithBlockNo:977757 blockHash:replacement.blockPrev blockRoot:nil
             blockVer:0 blockBits:replacement.blockBits blockNonce:0 blockTime:replacement.blockTime - 600
             blockPrev:nil isMain:YES];
+}
+
+- (void)checkHistoricalReplayWithStaleTip:(BOOL)onFork {
+    NSArray *history = self.historicalHeadersToCheckpoint;
+    NSData *first = history[0], *second = history[1];
+    BTBlock *replacement = [BTBlock blockWithMessage:first], *successor = [BTBlock blockWithMessage:second];
+    BTBlock *base = [self historicalBaseBefore:replacement];
     NSMutableData *wrongEnd = [self.headers.firstObject mutableCopy];
     ((uint8_t *)wrongEnd.mutableBytes)[79] ^= 1;
     for (NSData *end in @[wrongEnd, self.headers.firstObject]) {
@@ -4160,6 +4172,340 @@ static int countRestoreStatements(unsigned mask, void *context, void *statement,
     db.blocks = @[tip, invalid, [self blockAtIndex:0]];
     XCTAssertNil([BTPeer restoreHeaders:record provider:db]);
     XCTAssertNil([peer resumeRecordForBlock:[self alternateTipAfter:[self blockAtIndex:1]]]);
+}
+
+- (void)testKnownBlockAnnouncementSkipsRefreshButStillRequestsTransactions {
+    HeaderTestManager *manager = [self managerWithVerifiedLocalTip];
+    HeaderTestPeer *peer = manager.connectedPeers.anyObject;
+    peer.walletChain = manager.blockChain;
+    [peer setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+    [peer setValue:[NSMutableOrderedSet orderedSet] forKey:@"knownTxHashes"];
+    [peer setValue:[NSMutableArray array] forKey:@"invBlockHashes"];
+    [peer sendFilterLoadMessage:NSData.data];
+    NSData *txHash = [NSMutableData dataWithLength:32];
+    NSMutableData *inv = [NSMutableData data];
+    [inv appendVarInt:1];
+    [inv appendUInt32:2];
+    [inv appendData:[self blockAtIndex:1].blockHash]; // Already verified, below both tips.
+    NSUInteger requests = peer.requests;
+    [peer acceptMessage:inv type:MSG_INV];
+    [self drainPeerLoop];
+    XCTAssertFalse(peer.checkingMainnetHeaders);
+    XCTAssertNil(peer.requestedBlocks);
+    ((uint8_t *)inv.mutableBytes)[0] = 2;
+    [inv appendUInt32:1];
+    [inv appendData:txHash];
+    [peer acceptMessage:inv type:MSG_INV];
+    [self drainPeerLoop];
+    XCTAssertFalse(peer.checkingMainnetHeaders);
+    XCTAssertEqual(peer.requests, requests);
+    XCTAssertEqualObjects(peer.requestedTx, @[txHash]);
+    XCTAssertEqualObjects(peer.requestedBlocks, @[]);
+    XCTAssertEqualObjects(manager.blocksRemainingForSend, @0);
+}
+
+- (void)startRelayCheck:(HeaderTestPeer *)peer manager:(BTPeerManager *)manager {
+    BTBlock *other = [self alternateTipAfter:manager.blockChain.lastBlock];
+    XCTAssertFalse([manager verifyRelayedBlocks:@[other] fromPeer:peer]);
+    [self drainPeerLoop];
+    XCTAssertTrue(peer.checkingMainnetHeaders);
+    XCTAssertGreaterThan(manager.blocksRemainingForSend.integerValue, 0);
+}
+
+- (void)preserveHeaderResumeRecord {
+    NSString *key = @"bitheri.mainnet.verifiedHeaders.v1";
+    NSData *saved = [NSUserDefaults.standardUserDefaults dataForKey:key];
+    [self addTeardownBlock:^{ [NSUserDefaults.standardUserDefaults setObject:saved forKey:key]; }];
+}
+
+- (void)testTwoUnproductiveRelayChecksYieldToStandbyWithoutEvictingAddress {
+    [self preserveHeaderResumeRecord];
+    HeaderTestManager *manager = [ResumeTestManager new];
+    manager.running = manager.alreadySynced = YES;
+    HeaderTestChain *chain = [HeaderTestChain new];
+    chain.lastBlock = [self blockAtIndex:1];
+    manager.blockChain = (id)chain;
+    NSData *proof = [self wireHeaders:[self.headers subarrayWithRange:NSMakeRange(0, 2)]];
+    HeaderTestPeer *active = [self startPeerAtHeight:fixtureHeight + 1];
+    [active acceptMainnetHeaders:proof];
+    HeaderTestPeer *standby = [self startPeerAtHeight:fixtureHeight + 1];
+    [standby setValue:@2 forKey:@"peerAddress"];
+    [standby acceptMainnetHeaders:proof];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObjectsFromArray:@[active, standby]];
+    manager.downloadPeer = active;
+    [active setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+    [self startRelayCheck:active manager:manager];
+    [active acceptMainnetHeaders:proof];
+    XCTAssertFalse(active.closed);
+    [self startRelayCheck:active manager:manager];
+    [active acceptMainnetHeaders:proof];
+    XCTAssertTrue(active.closed);
+    XCTAssertTrue(active.connectionInterrupted);
+    XCTAssertFalse(active.connectionFailed);
+    [manager peer:active disconnectedWithError:nil];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    XCTAssertTrue([[manager valueForKey:@"peerCooldown"] count] > 0);
+    XCTAssertEqualObjects(manager.blocksRemainingForSend, @0);
+    XCTAssertTrue(standby.requestedMempool);
+}
+
+- (void)testStandbyChecksDoNotCountAndStrongerProofResetsRelayChecks {
+    HeaderTestManager *manager = [self managerWithVerifiedTipAtIndex:1];
+    HeaderTestPeer *peer = manager.connectedPeers.anyObject;
+    [peer setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+    NSData *proof = [self wireHeaders:[self.headers subarrayWithRange:NSMakeRange(0, 2)]];
+    [peer refreshMainnetHeadersAfterHeight:fixtureHeight + 1];
+    [self drainPeerLoop];
+    [peer acceptMainnetHeaders:proof];
+    [self startRelayCheck:peer manager:manager];
+    [peer acceptMainnetHeaders:proof];
+    XCTAssertFalse(peer.closed);
+    [self startRelayCheck:peer manager:manager];
+    [peer acceptMainnetHeaders:[self wireHeaders:self.headers]];
+    XCTAssertFalse(peer.closed);
+    [self startRelayCheck:peer manager:manager];
+    [peer acceptMainnetHeaders:[self wireHeaders:self.headers]];
+    XCTAssertFalse(peer.closed);
+    [self startRelayCheck:peer manager:manager];
+    [peer acceptMainnetHeaders:[self wireHeaders:self.headers]];
+    XCTAssertTrue(peer.closed);
+    XCTAssertNil(manager.blocksRemainingForSend);
+}
+
+- (void)testReturningToPreviouslyVerifiedTipDoesNotResetRelayChecks {
+    HeaderTestManager *manager = [self managerWithVerifiedLocalTip];
+    HeaderTestPeer *peer = manager.connectedPeers.anyObject;
+    [peer setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+    [self startRelayCheck:peer manager:manager];
+    [peer acceptMainnetHeaders:[self wireHeaders:[self.headers subarrayWithRange:NSMakeRange(0, 2)]]];
+    XCTAssertFalse(peer.closed);
+    [self startRelayCheck:peer manager:manager];
+    [peer acceptMainnetHeaders:[self wireHeaders:self.headers]];
+    XCTAssertTrue(peer.closed);
+}
+
+- (HeaderTestManager *)managerDownloadingFrom:(BTBlock *)base {
+    [self preserveHeaderResumeRecord];
+    HeaderTestManager *manager = [self managerWithVerifiedLocalTip];
+    HeaderTestPeer *peer = manager.connectedPeers.anyObject;
+    HeaderBatchChain *chain = [HeaderBatchChain new];
+    chain.stored = [@{base.blockHash:base} mutableCopy];
+    [chain setValue:base forKey:@"lastBlock"];
+    manager.blockChain = peer.walletChain = chain;
+    manager.downloadPeer = peer;
+    manager.synchronizing = peer.synchronising = YES;
+    [peer setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+    return manager;
+}
+
+- (void)testSameDownloadResumesWithoutResettingProgressOrReplacingTimer {
+    HeaderTestManager *manager = [self managerDownloadingFrom:[self blockAtIndex:0]];
+    HeaderTestPeer *peer = manager.connectedPeers.anyObject;
+    manager.alreadySynced = YES;
+    NSNumber *before = @(NSDate.timeIntervalSinceReferenceDate - 10);
+    [manager setValue:before forKey:@"lastSyncProgress"];
+    [manager scheduleSyncTimeoutAfter:PROTOCOL_TIMEOUT];
+    NSNumber *generation = [manager valueForKey:@"syncTimeoutGeneration"];
+    [self startRelayCheck:peer manager:manager];
+    XCTAssertFalse(peer.synchronising);
+    [peer acceptMainnetHeaders:[self wireHeaders:self.headers]];
+    [manager peerConnected:peer];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    [self drainPeerLoop];
+    XCTAssertTrue(peer.synchronising);
+    XCTAssertEqualObjects([manager valueForKey:@"lastSyncProgress"], before);
+    XCTAssertEqualObjects([manager valueForKey:@"syncTimeoutGeneration"], generation);
+    [peer disconnectPeer];
+}
+
+- (void)fireDownloadTimeout:(BTPeerManager *)manager {
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    [queue addOperationWithBlock:^{ [manager syncTimeout]; }];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testHistoricalProofLeavesTimeForTheResumedWalletBatch {
+    if (![self loadAddressesForWalletBatch]) return;
+    NSArray *history = self.historicalHeadersToCheckpoint;
+    BTBlock *next = [BTBlock blockWithMessage:history.firstObject];
+    BTBlock *base = [self historicalBaseBefore:next];
+    HeaderTestManager *manager = [self managerDownloadingFrom:base];
+    HeaderTestPeer *peer = manager.connectedPeers.anyObject;
+    peer.delegate = manager;
+    [manager setValue:@(NSDate.timeIntervalSinceReferenceDate - PROTOCOL_TIMEOUT - 1) forKey:@"lastSyncProgress"];
+
+    // A restored wallet needs history, even though the live tip stays the same.
+    XCTAssertFalse([manager verifyRelayedBlocks:@[next] fromPeer:peer]);
+    [self drainPeerLoop];
+    peer.headerTime += 18;
+    [peer acceptMessage:[self wireHeaders:history] type:MSG_HEADERS];
+    [self drainPeerLoop];
+    XCTAssertTrue(peer.checkingMainnetHeaders);
+    XCTAssertEqual(peer.lastVerifiedAdvance, 0);
+    peer.headerTime += 10;
+    [peer acceptMainnetHeaders:[self wireHeaders:self.headers]];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    [self drainPeerLoop];
+    XCTAssertTrue(peer.synchronising);
+    [self fireDownloadTimeout:manager];
+    XCTAssertFalse(peer.closed);
+    [peer acceptMessage:[self wireHeaders:@[history.firstObject]] type:MSG_HEADERS];
+    [self drainPeerLoop];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects(manager.blockChain.lastBlock.blockHash, next.blockHash);
+    peer.delegate = nil;
+    [peer disconnectPeer];
+}
+
+- (void)testReplayingVerifiedHistoryDoesNotExtendDownloadDeadline {
+    NSArray *history = self.historicalHeadersToCheckpoint;
+    BTBlock *base = [self historicalBaseBefore:[BTBlock blockWithMessage:history.firstObject]];
+    HeaderTestManager *manager = [self managerDownloadingFrom:base];
+    HeaderTestPeer *peer = manager.connectedPeers.anyObject;
+    NSNumber *expired = @(NSDate.timeIntervalSinceReferenceDate - PROTOCOL_TIMEOUT - 1);
+    [manager setValue:expired forKey:@"lastSyncProgress"];
+    for (NSUInteger attempt = 0; attempt < 2; attempt++) {
+        [peer refreshMainnetHeadersAfterHeight:base.blockNo fromHistoricalAncestor:base];
+        [self drainPeerLoop];
+        [peer acceptMessage:[self wireHeaders:history] type:MSG_HEADERS];
+        [self drainPeerLoop];
+        [peer acceptMainnetHeaders:[self wireHeaders:self.headers]];
+        XCTAssertFalse(peer.closed || peer.checkingMainnetHeaders);
+        if (!attempt) [peer setValue:expired forKey:@"lastVerifiedAdvance"];
+    }
+    [self fireDownloadTimeout:manager];
+    XCTAssertTrue(peer.closed);
+}
+
+- (void)testStrongerProofExtendsDownloadDeadlineButReplayDoesNot {
+    HeaderTestManager *manager = [self managerWithVerifiedTipAtIndex:1];
+    HeaderTestPeer *peer = manager.connectedPeers.anyObject;
+    [peer setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+    manager.downloadPeer = peer;
+    manager.synchronizing = YES;
+    NSNumber *expired = @(NSDate.timeIntervalSinceReferenceDate - PROTOCOL_TIMEOUT - 1);
+    [manager setValue:expired forKey:@"lastSyncProgress"];
+    NSData *proof = [self wireHeaders:self.headers];
+    [self startRelayCheck:peer manager:manager];
+    [peer acceptMainnetHeaders:proof];
+    [self fireDownloadTimeout:manager];
+    XCTAssertFalse(peer.closed);
+
+    // The wallet still has not saved a batch when the extra interval expires.
+    [peer setValue:expired forKey:@"lastVerifiedAdvance"];
+    [self startRelayCheck:peer manager:manager];
+    [peer acceptMainnetHeaders:proof];
+    XCTAssertFalse(peer.closed);
+    [self fireDownloadTimeout:manager];
+    XCTAssertTrue(peer.closed);
+    XCTAssertTrue(peer.connectionFailed);
+}
+
+- (BOOL)loadAddressesForWalletBatch {
+    XCTestExpectation *ready = [self expectationWithDescription:@"wallet addresses loaded"];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        [BTAddressManager.instance initAddress];
+        [ready fulfill];
+    });
+    [self waitForExpectationsWithTimeout:5 handler:nil];
+    if (!BTAddressManager.instance.isReady) {
+        XCTFail(@"Cannot check wallet progress before addresses are ready");
+        return NO;
+    }
+    return YES;
+}
+
+- (void)testSavedWalletBatchResetsRelayChecksWithoutStrongerProof {
+    if (![self loadAddressesForWalletBatch]) return;
+    HeaderTestManager *manager = [self managerDownloadingFrom:[self blockAtIndex:0]];
+    HeaderTestPeer *peer = manager.connectedPeers.anyObject;
+    NSData *proof = [self wireHeaders:self.headers];
+    [self startRelayCheck:peer manager:manager];
+    [peer acceptMainnetHeaders:proof];
+    XCTAssertFalse(peer.closed);
+    [manager peer:peer relayedHeaders:@[[self blockAtIndex:1]]];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.blockChain.lastBlock.blockNo, fixtureHeight + 1);
+    [self startRelayCheck:peer manager:manager];
+    [peer acceptMainnetHeaders:proof];
+    XCTAssertFalse(peer.closed);
+    [self startRelayCheck:peer manager:manager];
+    [peer acceptMainnetHeaders:proof];
+    XCTAssertTrue(peer.closed);
+}
+
+- (void)testHandshakeAllowsSteadyProgressButRejectsLateFinalHeaders {
+    for (NSNumber *delay in @[@29, @30]) {
+        HeaderTestPeer *peer = [self startPeerAtHeight:fixtureHeight + 2];
+        peer.headerTime += 29;
+        [peer acceptMainnetHeaders:[self wireHeaders:@[self.headers.firstObject]]];
+        peer.headerTime += delay.doubleValue;
+        [peer acceptMainnetHeaders:[self wireHeaders:[self.headers subarrayWithRange:NSMakeRange(1, 2)]]];
+        XCTAssertEqual(peer.status, delay.intValue == 29 ? BTPeerStatusConnected : BTPeerStatusDisconnected);
+        if (delay.intValue == 30) XCTAssertEqual(peer.versionLastBlock, 0u);
+    }
+}
+
+- (void)testHeaderRetryCannotExtendIdleDeadlineOrAcceptLateSuccess {
+    HeaderTestManager *manager = [self managerWithVerifiedTipAtIndex:1];
+    HeaderTestPeer *peer = manager.connectedPeers.anyObject;
+    [peer setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+    [self startRelayCheck:peer manager:manager];
+    peer.headerTime += 20;
+    [peer acceptMainnetHeaders:[self wireHeaders:@[]]];
+    XCTAssertTrue(peer.checkingMainnetHeaders);
+    peer.headerTime += 10;
+    [peer acceptMainnetHeaders:[self wireHeaders:self.headers]];
+    XCTAssertTrue(peer.closed);
+    XCTAssertTrue(peer.connectionInterrupted);
+    XCTAssertEqual(peer.versionLastBlock, fixtureHeight + 1);
+    XCTAssertNil(manager.blocksRemainingForSend);
+}
+
+- (void)testTimeoutWhileCheckingDoesNotCreateDownloadProgress {
+    HeaderTestManager *manager = [self managerWithVerifiedLocalTip];
+    HeaderTestPeer *peer = manager.connectedPeers.anyObject;
+    manager.downloadPeer = peer;
+    manager.synchronizing = YES;
+    [peer setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+    [self startRelayCheck:peer manager:manager];
+    NSNumber *before = @(NSDate.timeIntervalSinceReferenceDate - PROTOCOL_TIMEOUT - 1);
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    [queue addOperationWithBlock:^{
+        [manager setValue:before forKey:@"lastSyncProgress"];
+        [manager syncTimeout];
+    }];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertFalse(peer.closed);
+    XCTAssertEqualObjects([manager valueForKey:@"lastSyncProgress"], before);
+    [peer disconnectPeer];
+}
+
+- (void)testHistoricalProofNeedsSustainedProgressButCanExceedFiveMinutes {
+    for (NSNumber *pageSize in @[@1, @200]) {
+        HeaderTestPeer *peer = [self startPeerAtHeight:fixtureHeight + 2];
+        [peer acceptMainnetHeaders:[self wireHeaders:self.headers]];
+        [peer setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+        BTBlock *ancestor = [self blockAtIndex:0];
+        ancestor.blockNo -= 3000;
+        [peer refreshMainnetHeadersAfterHeight:ancestor.blockNo fromHistoricalAncestor:ancestor];
+        [self drainPeerLoop];
+        NSData *hash = ancestor.blockHash;
+        for (NSUInteger page = 0; page < 11; page++) {
+            NSMutableArray *headers = [NSMutableArray array];
+            for (NSUInteger i = 0; i < pageSize.unsignedIntegerValue; i++) {
+                NSMutableData *raw = [NSMutableData dataWithLength:80];
+                [raw replaceBytesInRange:NSMakeRange(4, 32) withBytes:hash.bytes];
+                [headers addObject:raw];
+                hash = raw.SHA256_2;
+            }
+            peer.headerTime += 29;
+            [peer acceptMessage:[self wireHeaders:headers] type:MSG_HEADERS];
+            [self drainPeerLoop];
+            XCTAssertEqual(peer.closed, page == 10 && pageSize.intValue == 1);
+        }
+        [peer disconnectPeer];
+    }
 }
 
 - (void)testSilentDownloadTimesOutOnPeerQueueDespiteAddressRelay {

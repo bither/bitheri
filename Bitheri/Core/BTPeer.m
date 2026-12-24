@@ -41,6 +41,7 @@
 #import "BTTx.h"
 #import "BTBlock.h"
 #import <arpa/inet.h>
+#import <time.h>
 #import "BTSettings.h"
 #import "BTPeerProvider.h"
 #import "BTTxProvider.h"
@@ -57,6 +58,8 @@
 #define PEER_MANAGER_MAX_TASK_CHECKING_INTERVAL (0.1)
 #define BLOOMFILTER_UPDATE_BLOCK_INTERVAL (100)
 #define PEER_READ_BATCH_MESSAGES 16
+#define HEADER_CHECK_WINDOW (5 * 60)
+#define MAX_HEADERS_PER_MESSAGE 2000
 #define PEER_READ_BATCH_BYTES (256 * 1024)
 #define HIGH_FEE_FILTER 1000 // 1 sat/vB in BIP133 sat/kvB
 
@@ -242,6 +245,11 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     NSUInteger _normalHeaderRequests;
     BOOL _waitingForNormalHeaders;
     BOOL _retriedEmptyProbe;
+    NSUInteger _relayChecksSinceProgress;
+    NSData *_bestHeaderWork;
+    BOOL _proofAdvanced;
+    NSTimeInterval _headerWindowStart, _headerProgressTime;
+    uint32_t _highestHeader, _headersInWindow;
     NSMutableSet<NSData *> *_bulkInventory;
     NSMutableSet<NSData *> *_pendingRelayTxHashes;
     NSTimeInterval _relayTxDeadline;
@@ -267,6 +275,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
 @property(atomic, strong) BTHeaderChain *verifiedHeaders;
 @property(atomic, copy) NSDictionary<NSNumber *, NSData *> *verifiedHistory;
 @property(atomic, readwrite) BOOL checkingMainnetHeaders;
+@property(atomic, readwrite) NSTimeInterval lastVerifiedAdvance;
 @property(atomic) int64_t feeFilter; // -1 until advertised on this connection
 @property(atomic) BOOL pendingBlockData;
 @property(atomic) uint32_t announcedHeight;
@@ -377,6 +386,9 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     _baseHeaders = nil;
     _locatorHeights = nil;
     _normalHeaderRequests = 0;
+    _relayChecksSinceProgress = 0;
+    _bestHeaderWork = nil;
+    self.lastVerifiedAdvance = 0;
     _inventoryDuringProbe = nil;
     _inventoryToVerify = nil;
     _waitingForNormalHeaders = NO;
@@ -591,6 +603,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
         if (_restoredTip && _restoredTip.blockNo < _probeCheckpoint.blockNo) {
             [self prepareHistoricalProbeFrom:_restoredTip];
         }
+        [self startHeaderTimeout];
         [self beginHeaderProbe];
     }
 #else
@@ -598,12 +611,58 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
 #endif
 }
 
-- (void)armHeaderTimeout {
+- (NSTimeInterval)headerTime {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC) / (double)NSEC_PER_SEC;
+}
+
+// A stalled refresh retires this connection, not the saved endpoint. Reuse the
+// manager's cooldown and failover for interrupted, previously verified peers.
+- (void)headerCheckStalled {
+    if (!self.checkingMainnetHeaders || self.status == BTPeerStatusDisconnected) return;
+    if (self.status == BTPeerStatusConnected) {
+        self.connectionInterrupted = YES;
+        [self disconnectPeer];
+    } else {
+        [self disconnectWithError:[NSError errorWithDomain:@"bitheri" code:ERR_PEER_TIMEOUT_CODE
+                                                 userInfo:@{NSLocalizedDescriptionKey: @"mainnet headers timeout"}]];
+    }
+}
+
+- (void)armHeaderTimeout:(NSTimeInterval)delay {
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
-    [self performSelector:@selector(disconnectWithError:)
-               withObject:[NSError errorWithDomain:@"bitheri" code:ERR_PEER_TIMEOUT_CODE
-                                          userInfo:@{NSLocalizedDescriptionKey: @"mainnet headers timeout"}]
-               afterDelay:PROTOCOL_TIMEOUT];
+    [self performSelector:@selector(headerCheckStalled) withObject:nil afterDelay:delay];
+}
+
+// One window per handshake or refresh, including empty retries and follow-up probes.
+- (void)startHeaderTimeout {
+    _headerWindowStart = _headerProgressTime = self.headerTime;
+    _proofAdvanced = NO;
+    _highestHeader = 0;
+    _headersInWindow = 0;
+    [self armHeaderTimeout:PROTOCOL_TIMEOUT];
+}
+
+- (BOOL)checkHeaderProgressAtHeight:(uint32_t)height count:(uint32_t)count {
+    NSTimeInterval now = self.headerTime;
+    NSTimeInterval remaining = HEADER_CHECK_WINDOW - (now - _headerWindowStart);
+    // The run loop can deliver a late response before its timer fires.
+    if (remaining <= 0 || now - _headerProgressTime >= PROTOCOL_TIMEOUT) {
+        [self headerCheckStalled];
+        return NO;
+    }
+    if (count && height > _highestHeader) {
+        // Count only newly verified heights, never a cached prefix or replay.
+        _headersInWindow += MIN(count, height - _highestHeader);
+        _highestHeader = height;
+        _headerProgressTime = now;
+        if (_headersInWindow >= MAX_HEADERS_PER_MESSAGE) {
+            _headerWindowStart = now;
+            _headersInWindow = 0;
+            remaining = HEADER_CHECK_WINDOW;
+        }
+        [self armHeaderTimeout:MIN(remaining, PROTOCOL_TIMEOUT)];
+    }
+    return YES;
 }
 
 // Store only the wallet tip and the cumulative work at a retained difficulty
@@ -681,7 +740,6 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
 
 - (void)beginHeaderProbe {
     _waitingForNormalHeaders = NO;
-    [self armHeaderTimeout];
     if (_historyTipHash) {
         [self sendHeadersRequest:@[_historyTipHash] stop:_historyStopHash];
         return;
@@ -741,11 +799,20 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     [self refreshMainnetHeadersAfterHeight:height fromHistoricalAncestor:nil];
 }
 
+- (void)recheckAnnouncedBlockAfterHeight:(uint32_t)height {
+    [self refreshMainnetHeadersAfterHeight:height fromHistoricalAncestor:nil fromRelay:YES];
+}
+
 - (void)refreshMainnetHeadersAfterHeight:(uint32_t)height fromHistoricalAncestor:(BTBlock *)ancestor {
+    [self refreshMainnetHeadersAfterHeight:height fromHistoricalAncestor:ancestor fromRelay:NO];
+}
+
+- (void)refreshMainnetHeadersAfterHeight:(uint32_t)height fromHistoricalAncestor:(BTBlock *)ancestor fromRelay:(BOOL)fromRelay {
 #if !BITCOIN_TESTNET
     @synchronized (self) {
         if (self.checkingMainnetHeaders || self.status != BTPeerStatusConnected || !self.runLoop) return;
         self.announcedHeight = MAX(self.announcedHeight, height + 1);
+        if (fromRelay) _relayChecksSinceProgress++;
         self.checkingMainnetHeaders = YES;
     }
     CFRunLoopPerformBlock(self.runLoop.getCFRunLoop, kCFRunLoopCommonModes, ^{
@@ -768,8 +835,8 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
         self.synchronising = NO;
         // getheaders replies have no request id. Drain ordinary requests before issuing the probe.
         _waitingForNormalHeaders = _normalHeaderRequests > 0;
-        if (_waitingForNormalHeaders) [self armHeaderTimeout];
-        else [self beginHeaderProbe];
+        [self startHeaderTimeout];
+        if (!_waitingForNormalHeaders) [self beginHeaderProbe];
     });
     CFRunLoopWakeUp(self.runLoop.getCFRunLoop);
 #endif
@@ -779,7 +846,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
 - (void)acceptHistoricalHeaders:(NSData *)message throughHeight:(uint32_t)stopHeight hash:(NSData *)stopHash {
     NSUInteger prefix = 0;
     uint64_t count = [message varIntAtOffset:0 length:&prefix];
-    if (!count || count > 2000 || _historyHeight >= stopHeight || count > stopHeight - _historyHeight ||
+    if (!count || count > MAX_HEADERS_PER_MESSAGE || _historyHeight >= stopHeight || count > stopHeight - _historyHeight ||
         message.length != prefix + 81 * count) {
         [self disconnectForFailure];
         return;
@@ -795,8 +862,8 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
         if (_historyHeight - _historyStartHeight <= BLOCK_DIFFICULTY_INTERVAL || _historyHeight % BLOCK_DIFFICULTY_INTERVAL == 0)
             _buildingHistory[@(_historyHeight)] = _historyTipHash;
     }
+    if (![self checkHeaderProgressAtHeight:_historyHeight count:(uint32_t)count]) return;
     if (_historyHeight < stopHeight) {
-        [self armHeaderTimeout];
         [self sendHeadersRequest:@[_historyTipHash] stop:stopHash];
         return;
     }
@@ -809,6 +876,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
         [self disconnectPeer];
         return;
     }
+    if (![self.verifiedHistory isEqualToDictionary:_buildingHistory]) _proofAdvanced = YES;
     self.verifiedHistory = _buildingHistory;
     _buildingHistory = nil;
     _historyTipHash = nil;
@@ -885,16 +953,31 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     return YES;
 }
 
+- (void)removeVerifiedAnnouncements {
+    // The common one-block announcement needs no per-header allocations.
+    NSData *single = _inventoryDuringProbe.count == 1 && !_inventoryToVerify.count ? _inventoryDuringProbe.anyObject : nil;
+    for (NSData *period in self.verifiedHeaders.reverseObjectEnumerator) {
+        if (!_inventoryDuringProbe.count && !_inventoryToVerify.count) break;
+        const BTVerifiedHeader *records = period.bytes;
+        for (NSUInteger i = 0; i < period.length / sizeof(*records); i++) @autoreleasepool {
+            if (single && (single.length != 32 || memcmp(single.bytes, records[i].hash, 32))) continue;
+            NSData *hash = single ?: [NSData dataWithBytes:records[i].hash length:32];
+            [_inventoryDuringProbe removeObject:hash];
+            [_inventoryToVerify removeObject:hash];
+            if (!_inventoryDuringProbe.count && !_inventoryToVerify.count) break;
+        }
+    }
+}
+
+- (void)resetRelayChecks {
+    @synchronized (self) { _relayChecksSinceProgress = 0; }
+}
+
 - (void)acceptMainnetHeaders:(NSData *)message {
     NSUInteger prefix = 0;
     uint64_t count = [message varIntAtOffset:0 length:&prefix];
-    if (!message.length || count > 2000 || message.length != prefix + count * 81) {
+    if (!message.length || count > MAX_HEADERS_PER_MESSAGE || message.length != prefix + count * 81) {
         [self disconnectForFailure];
-        return;
-    }
-    if (!count && _locatorHeights.count && !_retriedEmptyProbe) {
-        [self armHeaderTimeout];
-        [self sendHeaderProbeRetry:YES];
         return;
     }
     for (NSUInteger offset = prefix; offset < message.length; offset += 81) @autoreleasepool {
@@ -905,12 +988,17 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
         }
         if (![self appendMainnetHeader:header]) return;
     }
+    if (![self checkHeaderProgressAtHeight:_verifiedTip.blockNo count:(uint32_t)count]) return;
+    if (!count && _locatorHeights.count && !_retriedEmptyProbe) {
+        [self sendHeaderProbeRetry:YES];
+        return;
+    }
     BOOL initial = self.status == BTPeerStatusConnecting;
     BOOL belowClaim = initial && _verifiedTip.blockNo < _advertisedHeight;
     // Peer heights only trigger an API check. Never round a shortfall of one
     // or more blocks away when a peer has run out of headers.
     if (initial && !_restoreCompletion && _verifiedTip && _advertisedHeight &&
-        ((!count && belowClaim) || (count < 2000 && _verifiedTip.blockNo > _advertisedHeight)) &&
+        ((!count && belowClaim) || (count < MAX_HEADERS_PER_MESSAGE && _verifiedTip.blockNo > _advertisedHeight)) &&
         self.localChainTip.blockNo == _probeCheckpoint.blockNo) {
         int64_t interval = BLOCK_DIFFICULTY_INTERVAL;
         int64_t height = (int64_t)_probeCheckpoint.blockNo + _advertisedHeight - _verifiedTip.blockNo;
@@ -925,10 +1013,16 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
         [self disconnectForFailure];
         return;
     }
-    if (count == 2000 || belowClaim) {
-        [self armHeaderTimeout];
+    if (count == MAX_HEADERS_PER_MESSAGE || belowClaim) {
         [self sendHeadersRequest:@[_verifiedTip.blockHash] stop:nil];
         return;
+    }
+    // Returning to a previously proved tip after a shorter reply is not progress.
+    NSData *work = _buildingHeaders.lastWork;
+    if (work.length == 32 && (!_bestHeaderWork || memcmp(work.bytes, _bestHeaderWork.bytes, 32) > 0)) {
+        _bestHeaderWork = work;
+        _proofAdvanced = YES;
+        [self resetRelayChecks];
     }
     self.verifiedHeaders = _buildingHeaders.snapshot;
     _buildingHeaders = nil;
@@ -942,17 +1036,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     }
     _versionLastBlock = _verifiedTip.blockNo;
     _incrementalBlockHeight = 0;
-    // A locator can reuse a previously verified prefix without returning those headers again.
-    for (NSData *period in self.verifiedHeaders) {
-        if (!_inventoryDuringProbe.count && !_inventoryToVerify.count) break;
-        const BTVerifiedHeader *records = period.bytes;
-        for (NSUInteger i = 0; i < period.length / sizeof(*records); i++) @autoreleasepool {
-            NSData *hash = [NSData dataWithBytes:records[i].hash length:32];
-            [_inventoryDuringProbe removeObject:hash];
-            [_inventoryToVerify removeObject:hash];
-            if (!_inventoryDuringProbe.count && !_inventoryToVerify.count) break;
-        }
-    }
+    [self removeVerifiedAnnouncements];
     if (_inventoryToVerify.count) {
         [self disconnectForFailure]; // The fresh proof still does not cover the earlier announcement.
         return;
@@ -965,6 +1049,14 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     }
     _inventoryToVerify = nil;
     _inventoryDuringProbe = nil;
+    BOOL stalled;
+    @synchronized (self) { stalled = _relayChecksSinceProgress >= 2; }
+    if (stalled) {
+        [self headerCheckStalled];
+        return;
+    }
+    // Publish progress only after the full refresh succeeds, before the wallet timer can resume.
+    if (!initial && _proofAdvanced) self.lastVerifiedAdvance = NSDate.timeIntervalSinceReferenceDate;
     self.checkingMainnetHeaders = NO;
     if (initial) [self finishHandshake];
     else if (self.status == BTPeerStatusConnected) {
@@ -1001,7 +1093,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     @synchronized (self) {
         if (height >= self.announcedHeight) self.announcedHeight = 0;
         if (height >= self.versionLastBlock && _bulkInventory.count)
-            [self refreshMainnetHeadersAfterHeight:height];
+            [self recheckAnnouncedBlockAfterHeight:height];
     }
 }
 
@@ -1668,7 +1760,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
             }
         }
         uint32_t localHeight = self.localChainTip.blockNo;
-        if (localHeight >= self.versionLastBlock) [self refreshMainnetHeadersAfterHeight:localHeight];
+        if (localHeight >= self.versionLastBlock) [self recheckAnnouncedBlockAfterHeight:localHeight];
     } else if (blockHashes.count && !_historyTipHash) {
         BTBlock *local = self.localChainTip;
         NSData *verifiedTip = self.verifiedTipHash;
@@ -1682,8 +1774,13 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
             [self disconnectForFailure];
             return;
         }
-        if (_inventoryDuringProbe.count && !self.checkingMainnetHeaders) {
-            [self refreshMainnetHeadersAfterHeight:local.blockNo];
+        if (!self.checkingMainnetHeaders) {
+            [self removeVerifiedAnnouncements];
+            if (_inventoryDuringProbe.count) [self recheckAnnouncedBlockAfterHeight:local.blockNo];
+            else if ([local.blockHash isEqual:verifiedTip]) {
+                if (!txHashes.count) return;
+                [blockHashes removeAllObjects];
+            }
         }
     }
 #endif

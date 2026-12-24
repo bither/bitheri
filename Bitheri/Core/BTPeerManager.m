@@ -943,11 +943,17 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
 }
 
 - (void)syncTimeout {
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (self.downloadPeer.checkingMainnetHeaders || now < self.lastSyncProgress) {
-        self.lastSyncProgress = now; // header probes have their own per-response deadline
+    if (self.downloadPeer.checkingMainnetHeaders) {
+        // The peer bounds its own proof. A pending check is not wallet progress.
+        [self scheduleSyncTimeoutAfter:PROTOCOL_TIMEOUT];
+        return;
     }
-    NSTimeInterval remaining = PROTOCOL_TIMEOUT - (now - self.lastSyncProgress);
+    // A newly verified interval or stronger tip can finish just before the wallet deadline.
+    NSTimeInterval verified = self.downloadPeer.lastVerifiedAdvance;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now < self.lastSyncProgress) self.lastSyncProgress = now;
+    NSTimeInterval progress = verified > now ? self.lastSyncProgress : MAX(verified, self.lastSyncProgress);
+    NSTimeInterval remaining = PROTOCOL_TIMEOUT - (now - progress);
     if (remaining > 0) {
         [self scheduleSyncTimeoutAfter:remaining];
     } else {
@@ -1335,7 +1341,8 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
             [dPeer sendFilterLoadMessage:[self peerBloomFilter:peer]];
         }
 
-        // start blockchain sync
+        // A refresh on the same download must not start another stall timer.
+        BOOL newDownload = !self.synchronizing || self.downloadPeer != dPeer || previousTip != self.blockChain.lastBlock;
         if (self.downloadPeer != dPeer) {
             [self.downloadPeer disconnectPeer];
             self.downloadPeer = dPeer;
@@ -1351,13 +1358,13 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
             }];
         }
 
-        self.lastSyncProgress = [NSDate timeIntervalSinceReferenceDate];
+        if (newDownload) self.lastSyncProgress = [NSDate timeIntervalSinceReferenceDate];
         self.syncStartHeight = self.lastBlockHeight;
         DDLogDebug(@"%@:%d is downloading now", self.downloadPeer.host, self.downloadPeer.peerPort);
         self.synchronizing = YES;
         [self sendSyncProgressNotification];
 
-        [self scheduleSyncTimeoutAfter:PROTOCOL_TIMEOUT];
+        if (newDownload) [self scheduleSyncTimeoutAfter:PROTOCOL_TIMEOUT];
 
         // request just block headers up to a week before earliestKeyTime, and then merkleblocks after that
         if (self.doneSyncFromSPV) {
@@ -1597,7 +1604,7 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
                 // A refetched main-chain block may be the oldest retained header.
                 BTBlock *known = [self.blockChain getBlock:block.blockHash];
                 if (!known.isMain || !known.blockNo) {
-                    [peer refreshMainnetHeadersAfterHeight:self.lastBlockHeight];
+                    [peer recheckAnnouncedBlockAfterHeight:self.lastBlockHeight];
                     return NO;
                 }
                 height = known.blockNo - 1;
@@ -1631,7 +1638,7 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
         }
         if ((height >= checkpointHeight && ![peer matchesVerifiedHash:parentHash atHeight:height]) ||
             (height + 1 >= checkpointHeight && ![peer matchesVerifiedHash:block.blockHash atHeight:height + 1])) {
-            [peer refreshMainnetHeadersAfterHeight:self.lastBlockHeight];
+            [peer recheckAnnouncedBlockAfterHeight:self.lastBlockHeight];
             return NO;
         }
         if (best != peer && height + 1 >= checkpointHeight &&
@@ -1659,7 +1666,10 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
             return;
         }
         if (relayedCount == headers.count) {
-            if (self.lastBlockHeight != oldLastBlockNo) self.lastSyncProgress = [NSDate timeIntervalSinceReferenceDate];
+            if (self.lastBlockHeight != oldLastBlockNo) {
+                self.lastSyncProgress = [NSDate timeIntervalSinceReferenceDate];
+                [peer resetRelayChecks];
+            }
             [peer recordAcceptedBlocks:headers atHeight:self.lastBlockHeight];
             [peer saveVerifiedBlock:self.blockChain.lastBlock];
             [[BTAddressManager instance] blockChainChanged];
@@ -1727,8 +1737,9 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
             if (result < 0) {
                 [peer disconnectPeer]; // Retry from the stored tip after a local write failure.
             } else if (result > 0) {
-                if (peer == self.downloadPeer && ![self.blockChain.lastBlock.blockHash isEqual:oldLastHash]) {
-                    self.lastSyncProgress = [NSDate timeIntervalSinceReferenceDate];
+                if (![self.blockChain.lastBlock.blockHash isEqual:oldLastHash]) {
+                    if (peer == self.downloadPeer) self.lastSyncProgress = [NSDate timeIntervalSinceReferenceDate];
+                    [peer resetRelayChecks];
                 }
                 [peer recordAcceptedBlocks:@[b] atHeight:self.lastBlockHeight];
                 [peer saveVerifiedBlock:self.blockChain.lastBlock];
@@ -1807,7 +1818,10 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
             return [self registerMatchesInBlock:b fromPeer:peer];
         }];
         if (relayedCnt > 0) {
-            if (![self.blockChain.lastBlock.blockHash isEqual:oldTip]) self.lastSyncProgress = [NSDate timeIntervalSinceReferenceDate];
+            if (![self.blockChain.lastBlock.blockHash isEqual:oldTip]) {
+                self.lastSyncProgress = [NSDate timeIntervalSinceReferenceDate];
+                [peer resetRelayChecks];
+            }
             [peer recordAcceptedBlocks:blocks atHeight:self.lastBlockHeight];
             [self removeConfirmedTransactionsInBlocks:blocks];
             [peer saveVerifiedBlock:self.blockChain.lastBlock];

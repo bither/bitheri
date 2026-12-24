@@ -4539,6 +4539,145 @@ static int countRestoreStatements(unsigned mask, void *context, void *statement,
     [self waitForExpectationsWithTimeout:0.25 handler:nil];
 }
 
+- (DiscoveryTestManager *)managerForDownloadSwitchDuringSync:(BOOL)syncing {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    [self preserveHeaderResumeRecord];
+    manager.pendingLimits = [NSMutableArray array]; // Control when the vacant slot is refilled.
+    manager.running = YES;
+    manager.alreadySynced = !syncing;
+    HeaderBatchChain *chain = [HeaderBatchChain new];
+    BTBlock *tip = [self blockAtIndex:0];
+    chain.stored = [@{tip.blockHash:tip} mutableCopy];
+    [chain setValue:tip forKey:@"lastBlock"];
+    uint32_t index = syncing ? 1 : 0;
+    HeaderTestPeer *old = [self startPeerAtHeight:fixtureHeight + index];
+    [old acceptMainnetHeaders:[self wireHeaders:[self.headers subarrayWithRange:NSMakeRange(0, index + 1)]]];
+    manager.blockChain = old.walletChain = chain;
+    [old setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+    old.delegate = manager;
+    [[manager valueForKey:@"mutableConnectedPeers"] addObject:old];
+    [BTPeerProvider.instance addPeers:@[old]];
+    manager.downloadPeer = old;
+    manager.synchronizing = old.synchronising = syncing;
+    [self addTeardownBlock:^{
+        [manager stop];
+        [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+        [manager.pendingLimits removeAllObjects];
+    }];
+    return manager;
+}
+
+- (HeaderTestPeer *)switchToHigherPeer:(DiscoveryTestManager *)manager {
+    HeaderTestPeer *next = [self startPeerAtHeight:fixtureHeight + 2];
+    [next setValue:@2 forKey:@"peerAddress"];
+    [next setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+    next.walletChain = manager.blockChain;
+    next.delegate = manager;
+    [[manager valueForKey:@"mutableConnectedPeers"] addObject:next];
+    [next acceptMainnetHeaders:[self wireHeaders:self.headers]];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    [self drainPeerLoop];
+    XCTAssertEqual(manager.downloadPeer, next);
+    XCTAssertTrue(next.synchronising);
+    return next;
+}
+
+- (void)testDownloadSwitchClosesIdlePeerAndAllowsFreshConnectionFromCache {
+    DiscoveryTestManager *manager = [self managerForDownloadSwitchDuringSync:NO];
+    HeaderTestPeer *old = (id)manager.downloadPeer;
+    HeaderTestPeer *next = [self switchToHigherPeer:manager];
+    XCTAssertTrue(old.closed);
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    [manager peer:old disconnectedWithError:nil];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertFalse([manager.connectedPeers containsObject:old]);
+    manager.ordinarySeeds = @[]; // Read the isolated cache without DNS.
+    BTPeer *cached = [manager localPeersWithMaxPeerCount:1].firstObject;
+    XCTAssertEqualObjects(cached, old);
+    if (!cached) return;
+
+    XCTAssertEqual(cached.peerPort, old.peerPort);
+    FeeTestPeer *retry = [[FeeTestPeer alloc] initWithAddress:cached.peerAddress port:cached.peerPort
+                                                  timestamp:0 services:cached.peerServices];
+    manager.localPeers = @[retry];
+    void (^limit)(int) = manager.pendingLimits.firstObject;
+    XCTAssertNotNil(limit);
+    if (!limit) return;
+    limit(2);
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(retry.status, BTPeerStatusConnecting);
+    [manager peer:old disconnectedWithError:nil]; // A late close belongs to the old socket.
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual([manager.connectedPeers member:old], retry);
+    [retry acceptMainnetHeaders:[self wireHeaders:self.headers]];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(retry.status, BTPeerStatusConnected);
+    XCTAssertEqual(manager.downloadPeer, next);
+    XCTAssertTrue(next.synchronising);
+}
+
+- (void)testOldAnnouncementsCannotBlockSendAfterDownloadSwitch {
+    if (![self loadAddressesForWalletBatch]) return;
+    DiscoveryTestManager *manager = [self managerForDownloadSwitchDuringSync:NO];
+    HeaderTestPeer *old = (id)manager.downloadPeer;
+    NSArray *blocks = @[[self blockAtIndex:1], [self blockAtIndex:2]];
+    [old sendFilterLoadMessage:NSData.data];
+    NSMutableData *inv = [NSMutableData data];
+    [inv appendVarInt:blocks.count];
+    for (BTBlock *block in blocks) {
+        [inv appendUInt32:2];
+        [inv appendData:block.blockHash];
+    }
+    [old acceptMessage:inv type:MSG_INV];
+    [self drainPeerLoop];
+    XCTAssertTrue(old.checkingMainnetHeaders);
+    HeaderTestPeer *next = [self switchToHigherPeer:manager];
+    XCTAssertTrue(old.closed);
+    XCTAssertEqualObjects(manager.blocksRemainingForSend, @2);
+    [manager peer:next relayedBlocks:blocks];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.lastBlockHeight, fixtureHeight + 2);
+    XCTAssertEqualObjects(manager.blocksRemainingForSend, @0); // Even before the close callback.
+    [manager peer:old disconnectedWithError:nil];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects(BTPeerProvider.instance.getAllPeers, @[old]);
+    XCTAssertEqualObjects(manager.blocksRemainingForSend, @0);
+}
+
+- (void)testSwitchDuringSyncDiscardsLateBatchWithoutForgettingPreviousPeer {
+    DiscoveryTestManager *manager = [self managerForDownloadSwitchDuringSync:YES];
+    HeaderTestPeer *old = (id)manager.downloadPeer;
+    NSMutableSet *relays = [NSMutableSet setWithObject:old];
+    [[manager valueForKey:@"txRelays"] setObject:relays forKey:[NSMutableData dataWithLength:32]];
+    HeaderTestPeer *next = [self switchToHigherPeer:manager];
+    XCTAssertTrue(old.closed);
+    NSNumber *timer = [manager valueForKey:@"syncTimeoutGeneration"];
+    [manager peer:old relayedHeaders:@[[self blockAtIndex:1]]];
+    [manager peer:old disconnectedWithError:nil];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(manager.blockChain.lastBlock.blockNo, fixtureHeight);
+    XCTAssertEqual(manager.downloadPeer, next);
+    XCTAssertTrue(next.synchronising);
+    XCTAssertEqualObjects([manager valueForKey:@"syncTimeoutGeneration"], timer);
+    XCTAssertFalse([manager.connectedPeers containsObject:old]);
+    XCTAssertEqual(relays.count, 0u);
+    XCTAssertEqualObjects(BTPeerProvider.instance.getAllPeers, @[old]);
+}
+
+- (void)testDownloadSwitchCannotMaskAProtocolFailureAlreadyInProgress {
+    DiscoveryTestManager *manager = [self managerForDownloadSwitchDuringSync:NO];
+    HeaderTestPeer *old = (id)manager.downloadPeer;
+    // disconnectForFailure records the failure before closing the socket.
+    [old setValue:@YES forKey:@"connectionFailed"];
+    HeaderTestPeer *next = [self switchToHigherPeer:manager];
+    [manager peer:old disconnectedWithError:nil];
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(BTPeerProvider.instance.getAllPeers.count, 0u);
+    XCTAssertEqual(manager.downloadPeer, next);
+    XCTAssertFalse(next.closed);
+}
+
 - (void)testStandbyRefreshesOnceWhenHigherDownloadPeerLeaves {
     [self checkStandbyRefreshWithFirstFailure:NO];
 }

@@ -1344,7 +1344,7 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
         // A refresh on the same download must not start another stall timer.
         BOOL newDownload = !self.synchronizing || self.downloadPeer != dPeer || previousTip != self.blockChain.lastBlock;
         if (self.downloadPeer != dPeer) {
-            [self.downloadPeer disconnectPeer];
+            [self.downloadPeer disconnectForDownloadSwitch];
             self.downloadPeer = dPeer;
             self.refreshingStandby = nil;
         }
@@ -1458,7 +1458,8 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
         if (peer.lacksBloomSupport || peer.connectionInterrupted) [self deferPeer:peer];
         if (error == nil) {
             // A local close pruned before stop may arrive after restart, before its replacement.
-            if (current || peer.connectionFailed) [self peerNetworkError:peer];
+            if (peer.closedForDownloadSwitch && !peer.connectionFailed) [self removeConnectedPeer:peer];
+            else if (current || peer.connectionFailed) [self peerNetworkError:peer];
         } else if ([error.domain isEqual:@"bitheri"] && error.code == ERR_PEER_TIMEOUT_CODE) {
             if (peer.peerConnectedCnt > MAX_FAILED_COUNT) {
                 // Failed too many times, we don't want to play with it any more.

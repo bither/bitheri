@@ -90,6 +90,7 @@ typedef enum {
 // Recorded before the asynchronous socket close, only for a failure in a live session.
 @property(atomic, readonly) BOOL connectionFailed;
 @property(atomic, readonly) BOOL connectionInterrupted;
+@property(atomic, readonly) BOOL closedForDownloadSwitch;
 @property(nonatomic, readonly) NSString *host;
 
 @property(nonatomic, readonly) uint32_t peerAddress;
@@ -157,6 +158,8 @@ typedef enum {
 - (void)connectPeer;
 
 - (void)disconnectPeer;
+
+- (void)disconnectForDownloadSwitch;
 
 - (void)disconnectForFailure;
 

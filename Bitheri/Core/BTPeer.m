@@ -281,6 +281,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
 @property(atomic) uint32_t announcedHeight;
 @property(atomic, readwrite) BOOL connectionFailed;
 @property(atomic, readwrite) BOOL connectionInterrupted;
+@property(atomic, readwrite) BOOL closedForDownloadSwitch;
 
 @property(nonatomic, strong) NSInputStream *inputStream;
 @property(nonatomic, strong) NSOutputStream *outputStream;
@@ -365,6 +366,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     // The manager owns retries. A per-socket observer could reopen a discarded peer.
     self.connectionFailed = NO;
     self.connectionInterrupted = NO;
+    self.closedForDownloadSwitch = NO;
     self.sentVerAck = self.gotVerAck = NO;
     self.feeFilter = -1;
     self.pendingBlockData = NO;
@@ -443,6 +445,12 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
 
 - (void)disconnectPeer {
     [self disconnectWithError:nil];
+}
+
+- (void)disconnectForDownloadSwitch {
+    if (self.status != BTPeerStatusConnected) return;
+    self.closedForDownloadSwitch = YES;
+    [self disconnectPeer];
 }
 
 - (void)disconnectForFailure {

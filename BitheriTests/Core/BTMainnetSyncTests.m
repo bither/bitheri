@@ -4877,6 +4877,30 @@ static int countRestoreStatements(unsigned mask, void *context, void *statement,
     XCTAssertEqualObjects(manager.blocksRemainingForSend, @2);
 }
 
+- (void)testConnectedStaysFalseDuringStopCleanup {
+    HeaderTestManager *manager = [self managerWithVerifiedLocalTip];
+    [manager setValue:@YES forKey:@"connected"];
+    XCTAssertTrue(manager.connected);
+
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    queue.suspended = YES;
+    [manager stop];
+    XCTAssertFalse(manager.connected);
+
+    // Read on a separate queue without waiting for the second reset in stop.
+    XCTestExpectation *read = [self expectationWithDescription:@"connection check"];
+    XCTestExpectation *cleanup = [self expectationWithDescription:@"peer cleanup"];
+    [manager afterPendingPeerTasks:^{ [cleanup fulfill]; }];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        XCTAssertFalse(manager.connected);
+        [read fulfill];
+    });
+    queue.suspended = NO;
+    [self waitForExpectations:@[read, cleanup] timeout:3];
+    XCTAssertFalse(manager.connected);
+    XCTAssertEqual(manager.connectedPeers.count, 0u);
+}
+
 - (void)testStopBlocksSendingBeforeQueuedDisconnect {
     HeaderTestManager *manager = [self managerWithVerifiedLocalTip];
     NSOperationQueue *queue = [manager valueForKey:@"q"];

@@ -95,13 +95,15 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
 @property(nonatomic) NSTimeInterval lastHeightCheck;
 @property(atomic, strong, readwrite) BTBlock *pendingHeightCheck;
 @property(atomic) BOOL disconnectingPeers;
+// Stop cleanup and connection notifications access this flag on different queues.
+@property(atomic) BOOL connectionEstablished;
 @property(atomic, strong) BTPeer *refreshingStandby;
 
 @end
 
 @implementation BTPeerManager
 
-@synthesize connected = _connected;
+@synthesize connectionEstablished = _connected;
 
 + (instancetype)instance {
     static id singleton = nil;
@@ -139,7 +141,6 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
     _publishTimeouts = [NSMutableDictionary dictionary];
     _blockChain = [BTBlockChain instance];
     _running = NO;
-    _connected = NO;
 
     NSMutableArray *txs = [NSMutableArray arrayWithArray:[[BTTxProvider instance] getPublishedTxs]];
 
@@ -158,7 +159,7 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
 
 - (BOOL)connected {
     // A caught-up wallet has no download peer. A handshake alone is not a connection.
-    if (!_connected || !self.running || self.disconnectingPeers) return NO;
+    if (!self.connectionEstablished || !self.running || self.disconnectingPeers) return NO;
     for (BTPeer *peer in self.connectedPeers) {
         if (peer.status == BTPeerStatusConnected) return YES;
     }
@@ -864,7 +865,7 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
         self.pendingHeightCheck = nil;
         // clear bloom filter
         _bloomFilter = nil;
-        _connected = NO;
+        self.connectionEstablished = NO;
         self.syncStartHeight = 0;
         [self sendConnectedChangeNotification];
         [self sendSyncProgressNotification];
@@ -872,7 +873,7 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
             // Detach even pending handshakes before a queued restart can select the same addresses.
             NSSet<BTPeer *> *previous = [self detachConnectedPeers];
             BTPeer *downloadPeer = self.downloadPeer;
-            self->_connected = NO;
+            self.connectionEstablished = NO;
             self.downloadPeer = nil;
             self.refreshingStandby = nil;
             [self endSyncSession:NO];
@@ -1285,10 +1286,10 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
         self.connectFailure = 0;
         self.reconnectRetry = nil;
         self.reconnectDelay = 0;
-        if (!self->_connected) {
+        if (!self.connectionEstablished) {
             self.pendingHeightCheck = nil;
             self.suggestedHeight = 0;
-            self->_connected = YES;
+            self.connectionEstablished = YES;
             [self sendConnectedChangeNotification];
             // Discovery may have ended before the first handshake completed.
             [self scheduleForegroundRefill];
@@ -1501,8 +1502,8 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
             [self syncStopped:NO];
         }
 
-        if (self->_connected && !self.connected) {
-            self->_connected = NO;
+        if (self.connectionEstablished && !self.connected) {
+            self.connectionEstablished = NO;
             [self sendConnectedChangeNotification];
         }
         if (!self.running || self.disconnectingPeers || self.reconnectRetry) return;

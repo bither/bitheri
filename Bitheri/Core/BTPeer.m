@@ -262,7 +262,6 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     NSMutableSet<NSData *> *_inventoryToVerify;
     uint32_t _periodStartTime, _advertisedHeight;
     BOOL _bloomFilterSent;
-    uint32_t _incrementalBlockHeight;
     int _unrelatedTxRelayCount;
     NSString *_host;
     BOOL _synchronising;
@@ -279,6 +278,10 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
 @property(atomic) int64_t feeFilter; // -1 until advertised on this connection
 @property(atomic) BOOL pendingBlockData;
 @property(atomic) uint32_t announcedHeight;
+@property(atomic, readwrite) BTPeerStatus status;
+@property(atomic, readwrite) uint32_t versionLastBlock;
+@property(atomic) uint32_t incrementalBlockHeight;
+@property(atomic, readwrite) NSTimeInterval pingTime;
 @property(atomic, readwrite) BOOL connectionFailed;
 @property(atomic, readwrite) BOOL connectionInterrupted;
 @property(atomic, readwrite) BOOL closedForDownloadSwitch;
@@ -377,6 +380,8 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     _buildingHistory = nil;
     _historyTipHash = nil;
     @synchronized (self) {
+        self.versionLastBlock = 0;
+        self.incrementalBlockHeight = 0;
         _bulkInventory = nil;
         _pendingRelayTxHashes = nil;
         _relayTxDeadline = 0;
@@ -394,9 +399,8 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     _inventoryDuringProbe = nil;
     _inventoryToVerify = nil;
     _waitingForNormalHeaders = NO;
-    _versionLastBlock = _incrementalBlockHeight = 0;
-    _status = BTPeerStatusConnecting;
-    _pingTime = DBL_MAX;
+    self.status = BTPeerStatusConnecting;
+    self.pingTime = DBL_MAX;
     self.msgHeader = [NSMutableData data];
     self.msgPayload = [NSMutableData data];
     _readDeferred = NO;
@@ -482,7 +486,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     DDLogWarn(@"%@:%d disconnected%@%@", self.host, self.peerPort, error ? @", " : @"", error ?: @"");
     [NSObject cancelPreviousPerformRequestsWithTarget:self]; // cancel connect timeout
 
-    _status = BTPeerStatusDisconnected;
+    self.status = BTPeerStatusDisconnected;
 
     if (_restoreCompletion) {
         void (^completion)(BOOL) = _restoreCompletion;
@@ -508,7 +512,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
         CFRunLoopStop([self.runLoop getCFRunLoop]);
 
         self.gotVerAck = self.sentVerAck = NO;
-        _status = BTPeerStatusDisconnected;
+        self.status = BTPeerStatusDisconnected;
         [self.delegate peer:self disconnectedWithError:error];
     });
     CFRunLoopWakeUp([self.runLoop getCFRunLoop]);
@@ -769,7 +773,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     NSInteger start = count - 2;
     if (retry) {
         // A lagging peer may have matched its own tip. Replay at least that header.
-        int64_t peerHeight = self.status == BTPeerStatusConnecting ? _advertisedHeight : _versionLastBlock;
+        int64_t peerHeight = self.status == BTPeerStatusConnecting ? _advertisedHeight : self.versionLastBlock;
         start = MIN(start - 1, peerHeight - firstHeight(_baseHeaders) - 1);
     }
     NSInteger step = 1;
@@ -1042,8 +1046,11 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
         [self disconnectPeer];
         return;
     }
-    _versionLastBlock = _verifiedTip.blockNo;
-    _incrementalBlockHeight = 0;
+    // Publish the new base and its offset together for displayLastBlock.
+    @synchronized (self) {
+        self.versionLastBlock = _verifiedTip.blockNo;
+        self.incrementalBlockHeight = 0;
+    }
     [self removeVerifiedAnnouncements];
     if (_inventoryToVerify.count) {
         [self disconnectForFailure]; // The fresh proof still does not cover the earlier announcement.
@@ -1097,10 +1104,11 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
 }
 
 - (void)recordAcceptedHeight:(uint32_t)height {
-    _incrementalBlockHeight = height > self.versionLastBlock ? height - self.versionLastBlock : 0;
     @synchronized (self) {
+        uint32_t base = self.versionLastBlock;
+        self.incrementalBlockHeight = height > base ? height - base : 0;
         if (height >= self.announcedHeight) self.announcedHeight = 0;
-        if (height >= self.versionLastBlock && _bulkInventory.count)
+        if (height >= base && _bulkInventory.count)
             [self recheckAnnouncedBlockAfterHeight:height];
     }
 }
@@ -1197,8 +1205,8 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     }
     DDLogDebug(@"%@:%d handshake completed lastblock:%d", self.host, self.peerPort, self.versionLastBlock);
     [NSObject cancelPreviousPerformRequestsWithTarget:self]; // cancel pending handshake timeout
-    _status = BTPeerStatusConnected;
-    if (_status == BTPeerStatusConnected) [self.delegate peerConnected:self];
+    self.status = BTPeerStatusConnected;
+    if (self.status == BTPeerStatusConnected) [self.delegate peerConnected:self];
 }
 
 - (BTBlock *)localChainTip {
@@ -1609,7 +1617,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
 
     _advertisedHeight = [message UInt32AtOffset:80 + l];
 #if BITCOIN_TESTNET
-    _versionLastBlock = _advertisedHeight;
+    self.versionLastBlock = _advertisedHeight;
 #endif
     
     if (message.length < 80 + l + sizeof(uint32_t) + 1){
@@ -1643,7 +1651,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
         return;
     }
 
-    _pingTime = [NSDate timeIntervalSinceReferenceDate] - self.startTime; // use verack time as initial ping time
+    self.pingTime = [NSDate timeIntervalSinceReferenceDate] - self.startTime; // use verack time as initial ping time
     self.startTime = 0;
 
     DDLogDebug(@"%@:%u got verack in %fs", self.host, self.peerPort, self.pingTime);
@@ -1697,7 +1705,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
                                                 services:services]];
     }
 
-    if (_status == BTPeerStatusConnected) [self.delegate peer:self relayedPeers:peers];
+    if (self.status == BTPeerStatusConnected) [self.delegate peer:self relayedPeers:peers];
 }
 
 - (void)acceptInvMessage:(NSData *)message {
@@ -1842,7 +1850,9 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     }
 #if BITCOIN_TESTNET
     else {
-        _incrementalBlockHeight += blockCount;
+        @synchronized (self) {
+            self.incrementalBlockHeight += blockCount;
+        }
     }
 #endif
 }
@@ -1874,7 +1884,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
             self.currentTxHashes = nil;
             self.pendingBlockData = self.requestedBlockHashes.count > 0;
 
-            if (_status == BTPeerStatusConnected) {
+            if (self.status == BTPeerStatusConnected) {
                 if (self.synchronising && [self.syncBlockHashes containsObject:block.blockHash]) {
                     [self.syncBlockHashes removeObject:block.blockHash];
                     [self.syncBlocks addObject:block];
@@ -1904,7 +1914,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
         BOOL valid = YES;
         valid &= [tx verify];
         if (valid && ![tx hasDustOut]) {
-            if (_status == BTPeerStatusConnected) [self.delegate peer:self relayedTransaction:tx confirmed:NO];
+            if (self.status == BTPeerStatusConnected) [self.delegate peer:self relayedTransaction:tx confirmed:NO];
 //            [self checkDependencyWith:tx];
         }
         // do not check dependency now, may check it in future
@@ -1948,7 +1958,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
         }
         valid &= [tx verify];
         if (valid && needToRequest.count == 0) {
-            if (_status == BTPeerStatusConnected) [self.delegate peer:self relayedTransaction:tx];
+            if (self.status == BTPeerStatusConnected) [self.delegate peer:self relayedTransaction:tx];
             [self checkDependencyWith:tx];
         } else if (valid && needToRequest.count > 0) {
             for (NSData *txHash in needToRequest) {
@@ -2004,7 +2014,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
                 }
             }
             if (!stillNeedDependency) {
-                if (_status == BTPeerStatusConnected) [self.delegate peer:self relayedTransaction:eachTx confirmed:NO];
+                if (self.status == BTPeerStatusConnected) [self.delegate peer:self relayedTransaction:eachTx confirmed:NO];
                 [checkedTxs addObject:eachTx];
             }
         } else {
@@ -2038,7 +2048,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
             }
         }
         if (!stillNeedDependency) {
-            if (_status == BTPeerStatusConnected) [self.delegate peer:self relayedTransaction:eachTx confirmed:NO];
+            if (self.status == BTPeerStatusConnected) [self.delegate peer:self relayedTransaction:eachTx confirmed:NO];
             [checkedTxs addObject:eachTx];
         }
     }
@@ -2082,7 +2092,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
         }
         [headers addObject:block];
     }
-    if (_status == BTPeerStatusConnected) [self.delegate peer:self relayedHeaders:headers];
+    if (self.status == BTPeerStatusConnected) [self.delegate peer:self relayedHeaders:headers];
 }
 
 - (void)acceptGetAddrMessage:(NSData *)message {
@@ -2192,7 +2202,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     NSTimeInterval pingTime = [NSDate timeIntervalSinceReferenceDate] - self.startTime;
 
     // 50% low pass filter on current ping time
-    _pingTime = self.pingTime * 0.5 + pingTime * 0.5;
+    self.pingTime = self.pingTime * 0.5 + pingTime * 0.5;
     self.startTime = 0;
 
     DDLogDebug(@"%@:%u got pong in %fs", self.host, self.peerPort, self.pingTime);
@@ -2231,7 +2241,7 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
         self.currentBlock = block;
     }
     else {
-        if (_status == BTPeerStatusConnected) {
+        if (self.status == BTPeerStatusConnected) {
             if (self.synchronising && [self.syncBlockHashes containsObject:block.blockHash]) {
                 [self.syncBlockHashes removeObject:block.blockHash];
                 [self.syncBlocks addObject:block];
@@ -2465,7 +2475,11 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
 }
 
 - (uint32_t)displayLastBlock {
-    return self.status == BTPeerStatusConnected ? MAX(self.versionLastBlock + _incrementalBlockHeight, self.announcedHeight) : 0;
+    @synchronized (self) {
+        if (self.status != BTPeerStatusConnected) return 0;
+        uint32_t height = self.versionLastBlock + self.incrementalBlockHeight;
+        return MAX(height, self.announcedHeight);
+    }
 }
 
 - (BOOL)relayTxesBeforeFilter{

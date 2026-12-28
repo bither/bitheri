@@ -1297,11 +1297,13 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
 
         if (self.refreshingStandby == peer) self.refreshingStandby = nil;
         [peer connectSucceed];
-        self->_bloomFilter = nil; // make sure the bloom filter is updated
-        [peer sendFilterLoadMessage:[self peerBloomFilter:peer]];
-
         BTBlock *previousTip = self.blockChain.lastBlock;
-        if (![self prepareLocalChainForPeer:dPeer]) {
+        BOOL chainReady = [self prepareLocalChainForPeer:dPeer];
+        // A rollback makes previously confirmed spends pending again. Include
+        // their outpoints before requesting blocks from the replacement branch.
+        self->_bloomFilter = nil;
+        [peer sendFilterLoadMessage:[self peerBloomFilter:peer]];
+        if (!chainReady) {
             [dPeer awaitBlockAfterHeight:self.lastBlockHeight];
             return; // wait for more work or a common ancestor; keep the public peer
         }

@@ -86,7 +86,7 @@ typedef enum {
 // set this to the timestamp when the wallet was created to improve initial sync time (interval since refrence date)
 //@property (nonatomic, assign) NSTimeInterval earliestKeyTime;
 
-@property(nonatomic, readonly) BTPeerStatus status;
+@property(atomic, readonly) BTPeerStatus status;
 // Recorded before the asynchronous socket close, only for a failure in a live session.
 @property(atomic, readonly) BOOL connectionFailed;
 @property(atomic, readonly) BOOL connectionInterrupted;
@@ -102,9 +102,9 @@ typedef enum {
 @property(nonatomic, readonly) uint32_t version;
 @property(nonatomic, readonly) uint64_t nonce;
 @property(nonatomic, readonly) NSString *userAgent;
-@property(nonatomic, readonly) uint32_t versionLastBlock;
+@property(atomic, readonly) uint32_t versionLastBlock;
 @property(nonatomic, readonly) uint32_t displayLastBlock;
-@property(nonatomic, readonly) NSTimeInterval pingTime;
+@property(atomic, readonly) NSTimeInterval pingTime;
 @property(nonatomic, assign) NSTimeInterval timestamp; // last seen time (interval since reference date)
 @property(nonatomic, readonly) BOOL relayTxesBeforeFilter;
 @property(nonatomic, readonly) BOOL canRelayTx;

@@ -842,8 +842,10 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
         [spentOutputs unionSet:spent]; // add inputs to spent output set
         
         NSSet *addressSet = [self getBelongAccountAddressesFromAddresses:[tx getOutAddressList]];
-        for (BTOut *out in tx.outs) { // add outputs to UTXO set
-            if ([addressSet containsObject:out.outAddress]) {
+        for (BTOut *out in tx.outs) {
+            // A confirmed child no longer appears in the pending inputs above.
+            if ((out.outStatus == unspent || out.outStatus == reloadUnspent) &&
+                [addressSet containsObject:out.outAddress]) {
                 [utxos addObject:getOutPoint(tx.txHash, out.outSn)];
                 balance += out.outValue;
             }
@@ -966,7 +968,7 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
     [[BTHDAccountAddressProvider instance] getUnspendOutCountByHDAccountId:self.hdAccountId pathType:INTERNAL_ROOT_PATH] +
     [[BTHDAccountAddressProvider instance] getUnconfirmedSpentOutCountByHDAccountId:self.hdAccountId pathType:INTERNAL_ROOT_PATH];
     if ([self getExternalPub:EXTERNAL_BIP49_PATH]) {
-        count += [self allGeneratedExternalAddressCountForPathType:EXTERNAL_BIP49_PATH] * 2;
+        count += [self allGeneratedExternalAddressCountForPathType:EXTERNAL_BIP49_PATH] * 3;
     }
     if ([self getInternalPub:INTERNAL_BIP49_PATH]) {
         count += [[BTHDAccountAddressProvider instance] getUnspendOutCountByHDAccountId:self.hdAccountId pathType:INTERNAL_BIP49_PATH] +
@@ -984,7 +986,10 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
     pubs = [[BTHDAccountAddressProvider instance] getPubsByHDAccountId:self.hdAccountId pathType:EXTERNAL_BIP49_PATH];
     for (NSData *pub in pubs) {
         [filter insertData:pub];
-        [filter insertData:[[BTKey alloc] initWithPublicKey:pub].toSegwitAddress.addressToHash160];
+        // BIP37 matches the redeem script pushed by scriptSig, without its push length.
+        NSData *redeemScript = [BTHDAccountUtil getRedeemScript:pub].scriptDataElements.firstObject;
+        [filter insertData:redeemScript];
+        [filter insertData:redeemScript.hash160];
     }
     NSArray *outs = [[BTHDAccountAddressProvider instance] getUnspendOutByHDAccountId:self.hdAccountId pathType:INTERNAL_ROOT_PATH];
     for (BTOut *out in outs) {

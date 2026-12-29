@@ -125,7 +125,7 @@ static uint32_t getCompact(const BIGNUM *bn) {
 
     if (message.length < 80) return nil;
 
-    NSUInteger off = 0, l = 0, len = 0;
+    NSUInteger off = 0, l = 0;
 
     _blockHash = [message subdataWithRange:NSMakeRange(0, 80)].SHA256_2;
     _blockVer = [message UInt32AtOffset:off];
@@ -140,14 +140,25 @@ static uint32_t getCompact(const BIGNUM *bn) {
     off += sizeof(uint32_t);
     _blockNonce = [message UInt32AtOffset:off];
     off += sizeof(uint32_t);
+    _blockNo = BLOCK_UNKNOWN_HEIGHT;
+
+    // Stored headers are 80 bytes. A headers reply appends a zero transaction count.
+    if (message.length == off || (message.length == off + 1 && [message UInt8AtOffset:off] == 0)) return self;
     _totalTransactions = [message UInt32AtOffset:off];
+    // For a header, toData appends a zero transaction count and two empty fields.
+    if (!_totalTransactions && message.length == off + 6 && [message UInt16AtOffset:off + 4] == 0) return self;
+    // Even a transaction with one input, one output and empty scripts needs 60 base bytes.
+    if (!_totalTransactions || _totalTransactions > BT_MAX_BLOCK_BASE_SIZE / 60) return nil;
     off += sizeof(uint32_t);
-    len = (NSUInteger) ([message varIntAtOffset:off length:&l] * CC_SHA256_DIGEST_LENGTH);
+    uint64_t count = [message varIntAtOffset:off length:&l];
     off += l;
-    _hashes = off + len > message.length ? nil : [message subdataWithRange:NSMakeRange(off, len)];
+    if (!count || count > _totalTransactions || off > message.length ||
+        count > (message.length - off) / CC_SHA256_DIGEST_LENGTH) return nil;
+    NSUInteger len = (NSUInteger)count * CC_SHA256_DIGEST_LENGTH;
+    _hashes = [message subdataWithRange:NSMakeRange(off, len)];
     off += len;
     _flags = [message dataAtOffset:off length:&l];
-    _blockNo = BLOCK_UNKNOWN_HEIGHT;
+    if (!_flags.length) return nil;
 
     return self;
 }
@@ -183,6 +194,7 @@ static uint32_t getCompact(const BIGNUM *bn) {
             [self _walk:&hashIdx :&flagIdx :0 :^id(NSData *hash, BOOL flag) {
                 return hash;
             } :^id(id left, id right) {
+                if (!left) return nil;
                 [d setData:left];
                 [d appendData:right ?: left]; // if right branch is missing, duplicate left branch
                 return d.SHA256_2;
@@ -349,13 +361,14 @@ static uint32_t getCompact(const BIGNUM *bn) {
 // recursively walks the merkle tree in depth first order, calling leaf(hash, flag) for each stored hash, and
 // branch(left, right) with the result from each branch
 - (id)_walk:(int *)hashIdx :(int *)flagIdx :(int)depth :(id (^)(NSData *, BOOL))leaf :(id (^)(id, id))branch {
-    if ((*flagIdx) / 8 >= _flags.length || (*hashIdx + 1) * CC_SHA256_DIGEST_LENGTH > _hashes.length) return leaf(nil, NO);
+    if (!_totalTransactions || (*flagIdx) / 8 >= _flags.length ||
+        *hashIdx >= _hashes.length / CC_SHA256_DIGEST_LENGTH) return leaf(nil, NO);
 
     BOOL flag = (BOOL) (((const uint8_t *) _flags.bytes)[*flagIdx / 8] & (1 << (*flagIdx % 8)));
 
     (*flagIdx)++;
 
-    if (!flag || depth == ceil(log2(_totalTransactions))) {
+    if (!flag || depth >= ceil(log2(_totalTransactions))) {
         NSData *hash = [_hashes hashAtOffset:(NSUInteger) ((*hashIdx) * CC_SHA256_DIGEST_LENGTH)];
 
         (*hashIdx)++;

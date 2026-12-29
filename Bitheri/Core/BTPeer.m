@@ -1515,7 +1515,12 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
 
 - (void)acceptMessage:(NSData *)message type:(NSString *)type {
     CFRunLoopPerformBlock([self.runLoop getCFRunLoop], kCFRunLoopCommonModes, ^{
-        [self processMessage:message type:type];
+        @try {
+            [self processMessage:message type:type];
+        } @catch (NSException *exception) {
+            DDLogWarn(@"Discarding peer after %@ while processing %@", exception.name, type);
+            [self disconnectForFailure];
+        }
     });
     CFRunLoopWakeUp([self.runLoop getCFRunLoop]);
 }
@@ -1865,11 +1870,11 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
         return;
     }
 
-    [self processReceivedTransaction:tx];
+    [self processReceivedTransaction:tx message:message];
     [self finishRelayRequest:tx.txHash];
 }
 
-- (void)processReceivedTransaction:(BTTx *)tx {
+- (void)processReceivedTransaction:(BTTx *)tx message:(NSData *)message {
     DDLogDebug(@"%@:%u got tx %@", self.host, self.peerPort, [NSString hexWithHash:tx.txHash]);
 
     if ([self.currentTxHashes containsObject:tx.txHash]) {
@@ -1900,9 +1905,19 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
     } else {
         // A second copy of a matched transaction must wait for the same block decision.
         if (self.currentBlock && [self.currentBlock.txHashes containsObject:tx.txHash]) return;
-        if ([[BTAddressManager instance] isTxRelated:tx]) {
+        BOOL related = NO, checked = NO;
+        @try {
+            related = [[BTAddressManager instance] isTxRelated:tx];
+            checked = YES;
+        } @catch (NSException *exception) {
+            DDLogWarn(@"Local transaction relevance check failed: %@", exception.name);
+            // The lookup may have partially populated HD account IDs. Validate a fresh transaction.
+            tx = [BTTx transactionWithMessage:message];
+            if (!tx) return;
+        }
+        if (checked && related) {
             _unrelatedTxRelayCount = 0;
-        } else {
+        } else if (checked) {
             _unrelatedTxRelayCount += 1;
             if (_unrelatedTxRelayCount > MAX_UNRELATED_TX_RELAY_COUNT) {
                 [self disconnectWithError:[NSError errorWithDomain:@"bitheri" code:ERR_PEER_RELAY_TO_MUCH_UNRELAY_TX
@@ -2156,9 +2171,8 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
 - (void)acceptNotFoundMessage:(NSData *)message {
     NSUInteger l, count = [message varIntAtOffset:0 length:&l];
 
-    if (l == 0 || message.length < l + count * 36) {
-        [self error:@"malformed notfount message, length is %u, should be %u for %u items", (int) message.length,
-                    (int) ((l == 0) ? 1 : l) + (int) count * 36, (int) count];
+    if (l > message.length || count > (message.length - l) / 36) {
+        [self error:@"malformed notfound message"];
         return;
     }
     for (NSUInteger off = l; off < l + count * 36; off += 36) {
@@ -2215,8 +2229,8 @@ static NSComparisonResult compareHeaderWork(BTHeaderChain *lhs, BTHeaderChain *r
 
     BTBlock *block = [BTBlock blockWithMessage:message];
 
-    if (!block.valid) {
-        [self error:@"invalid merkleblock: %@", [NSString hexWithHash:block.blockHash]];
+    if (!block.totalTransactions || !block.valid) {
+        [self error:@"invalid merkleblock"];
         return;
     }
     else {

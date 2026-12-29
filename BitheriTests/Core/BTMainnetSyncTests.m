@@ -8,6 +8,7 @@
 #import "BTTxProvider.h"
 #import "BTSettings.h"
 #import "BTTx.h"
+#import "../TestData/BTTxTestData.h"
 #import "BTIn.h"
 #import "BTTxBuilder.h"
 #import "BTOut.h"
@@ -17,6 +18,7 @@
 #import "BTHDAccountAddressProvider.h"
 #import "NSString+Base58.h"
 #import "NSMutableData+Bitcoin.h"
+#import "NSData+Bitcoin.h"
 #import "NSData+Hash.h"
 #import "FMDatabaseAdditions.h"
 
@@ -51,6 +53,7 @@
 - (void)acceptNotFoundMessage:(NSData *)message;
 - (void)finishHandshake;
 - (void)acceptMessage:(NSData *)message type:(NSString *)type;
+- (void)processMessage:(NSData *)message type:(NSString *)type;
 - (BOOL)appendMainnetHeader:(BTBlock *)header;
 - (void)acceptMainnetHeaders:(NSData *)message;
 - (void)acceptHistoricalHeaders:(NSData *)message throughHeight:(uint32_t)height hash:(NSData *)hash;
@@ -156,6 +159,15 @@ static SyntheticSyncHeader *syncHeader(uint32_t index, NSData *parent, uint32_t 
 - (void)sendMemPoolMessage { self.requestedMempool = YES; }
 @end
 
+@interface FailingDecodePeer : BTPeer
+@end
+
+@implementation FailingDecodePeer
+- (void)acceptTxMessage:(NSData *)message {
+    [NSException raise:NSRangeException format:@"Simulated decoder failure"];
+}
+@end
+
 @interface PaymentTestPeer : BTPeer
 @property(copy) NSString *command;
 @property(copy) NSData *payload;
@@ -218,6 +230,7 @@ static SyntheticSyncHeader *syncHeader(uint32_t index, NSData *parent, uint32_t 
 @interface HeaderTestManager : BTPeerManager
 @property BOOL alreadySynced;
 @property(strong) NSMutableArray *registered;
+@property(strong) BTTx *lastRegisteredTx;
 @property(strong) BTBlock *filterTip;
 @end
 
@@ -228,6 +241,7 @@ static SyntheticSyncHeader *syncHeader(uint32_t index, NSData *parent, uint32_t 
 }
 - (BOOL)doneSyncFromSPV { return self.alreadySynced; }
 - (BOOL)registerTransaction:(BTTx *)tx fromPeer:(BTPeer *)peer confirmed:(BOOL)confirmed {
+    self.lastRegisteredTx = tx;
     [self.registered addObject:@[tx.txHash, @(confirmed)]];
     return YES;
 }
@@ -2143,6 +2157,240 @@ static const uint32_t fixtureHeight = 977760;
     [manager peer:old disconnectedWithError:nil];
     [queue waitUntilAllOperationsAreFinished];
     XCTAssertEqualObjects(BTPeerProvider.instance.getAllPeers, (@[old]));
+    manager.pendingLimits = nil;
+    [manager stop];
+    [queue waitUntilAllOperationsAreFinished];
+}
+
+- (void)testPeerFieldLengthsStayWithinTheMessage {
+    NSUInteger length = 0;
+    NSData *fields = @"00024142".hexToData;
+    XCTAssertEqualObjects([fields dataAtOffset:0 length:&length], NSData.data);
+    XCTAssertEqual(length, 1u);
+    XCTAssertEqualObjects([fields stringAtOffset:1 length:&length], @"AB");
+    XCTAssertEqual(length, 3u);
+    XCTAssertNil([fields hashAtOffset:NSUIntegerMax]);
+    XCTAssertEqual([fields UInt32AtOffset:NSUIntegerMax], 0u);
+    for (NSString *hex in @[@"fd", @"fe0000", @"ff00000000", @"0201", @"ffffffffffffffffff"]) {
+        NSData *data = hex.hexToData;
+        XCTAssertNil([data dataAtOffset:0 length:&length]);
+        XCTAssertEqual(length, data.length);
+        XCTAssertNil([data stringAtOffset:0 length:NULL]);
+    }
+}
+
+- (void)testSerializedHeaderRoundTripsButIsNotAMerkleProof {
+    BTBlock *header = [BTBlock blockWithMessage:self.headers.firstObject];
+    NSData *serialized = header.toData;
+    XCTAssertEqual(serialized.length, 86u);
+    BTBlock *restored = [BTBlock blockWithMessage:serialized];
+    XCTAssertTrue(restored.valid);
+    XCTAssertEqualObjects(restored.blockHash, header.blockHash);
+    XCTAssertEqualObjects(restored.toData, serialized);
+
+    BTPeer *peer = [BTPeer new];
+    [peer setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    [peer processMessage:serialized type:MSG_MERKLEBLOCK];
+    XCTAssertTrue(peer.connectionFailed);
+    XCTAssertEqual(peer.status, BTPeerStatusDisconnected);
+
+    NSMutableData *incomplete = [serialized mutableCopy];
+    incomplete.length--;
+    XCTAssertNil([BTBlock blockWithMessage:incomplete]);
+    [incomplete appendUInt8:1];
+    XCTAssertNil([BTBlock blockWithMessage:incomplete]);
+}
+
+- (void)testPeerMerkleBlockPreservesHeadersAndRejectsIncompleteProofs {
+    NSMutableData *wire = [self.headers.firstObject mutableCopy];
+    BTBlock *header = [BTBlock blockWithMessage:wire];
+    XCTAssertTrue(header.valid);
+    [wire appendUInt8:0];
+    XCTAssertTrue([BTBlock blockWithMessage:wire].valid);
+    wire.length = 80;
+    [wire appendUInt32:1];
+    [wire appendVarInt:1];
+    [wire appendData:header.blockRoot];
+    [wire appendVarInt:1];
+    XCTAssertNil([BTBlock blockWithMessage:wire]);
+    [wire appendUInt8:1];
+    BTBlock *block = [BTBlock blockWithMessage:wire];
+    XCTAssertTrue(block.valid);
+    XCTAssertEqualObjects(block.txHashes, @[header.blockRoot]);
+    [wire appendUInt8:0];
+    XCTAssertEqualObjects([BTBlock blockWithMessage:wire].txHashes, block.txHashes);
+    [wire resetBytesInRange:NSMakeRange(80, 4)];
+    XCTAssertNil([BTBlock blockWithMessage:wire]);
+    wire.length = 80;
+    [wire appendUInt32:1];
+    [wire appendVarInt:UINT64_MAX];
+    XCTAssertNil([BTBlock blockWithMessage:wire]);
+}
+
+- (void)testLegacyTransactionsKeepTheirBytesAndHashes {
+    for (NSString *hex in [rawTxs componentsSeparatedByString:@"\n"]) {
+        NSData *bytes = hex.hexToData;
+        BTTx *tx = [[BTTx alloc] initWithMessage:bytes];
+        XCTAssertEqualObjects(tx.txHash, bytes.SHA256_2);
+        XCTAssertEqualObjects(tx.toData, bytes);
+    }
+}
+
+- (void)testPeerTransactionRequiresCompleteInputsOutputsAndWitnesses {
+    NSMutableData *wire = [NSMutableData data];
+    [wire appendUInt32:1];
+    [wire appendVarInt:1];
+    [wire appendData:self.headers.firstObject.SHA256_2];
+    [wire appendUInt32:0];
+    [wire appendVarInt:0];
+    [wire appendUInt32:UINT32_MAX];
+    NSUInteger outputs = wire.length;
+    [wire appendVarInt:1];
+    [wire appendUInt64:1000];
+    [wire appendVarInt:1];
+    [wire appendUInt8:0x51];
+    [wire appendUInt32:12];
+    BTTx *plain = [BTTx transactionWithMessage:wire];
+    XCTAssertEqualObjects(plain.txHash, wire.SHA256_2);
+    NSMutableData *segwit = [wire mutableCopy];
+    [segwit replaceBytesInRange:NSMakeRange(4, 0) withBytes:"\x00\x01" length:2];
+    [segwit replaceBytesInRange:NSMakeRange(segwit.length - 4, 0) withBytes:"\x01\x01\x11" length:3];
+    BTTx *witness = [BTTx transactionWithMessage:segwit];
+    XCTAssertEqualObjects(witness.txHash, plain.txHash);
+    XCTAssertEqual(witness.txLockTime, 12u);
+    NSMutableData *twoItems = [wire mutableCopy];
+    [twoItems replaceBytesInRange:NSMakeRange(4, 0) withBytes:"\x00\x01" length:2];
+    twoItems.length -= sizeof(uint32_t);
+    [twoItems appendData:@"02011121".hexToData];
+    [twoItems increaseLengthBy:33];
+    [twoItems appendUInt32:12];
+    BTTx *twoItemWitness = [BTTx transactionWithMessage:twoItems];
+    XCTAssertEqualObjects(twoItemWitness.txHash, plain.txHash);
+    XCTAssertEqual(twoItemWitness.txLockTime, 12u);
+    NSMutableData *script = [@"0014".hexToData mutableCopy];
+    [script appendData:[NSMutableData dataWithLength:33].hash160];
+    XCTAssertEqualObjects(((BTIn *)twoItemWitness.ins.firstObject).inSignature, script);
+    for (NSData *tx in @[wire, segwit, twoItems]) {
+        for (NSUInteger size = 0; size < tx.length; size++) {
+            XCTAssertNil([BTTx transactionWithMessage:[tx subdataWithRange:NSMakeRange(0, size)]]);
+        }
+        // The legacy importer allowed extra data before the final lock time.
+        NSMutableData *extended = [tx mutableCopy];
+        [extended replaceBytesInRange:NSMakeRange(tx.length - 4, 0) withBytes:"\x00" length:1];
+        XCTAssertEqualObjects([BTTx transactionWithMessage:extended].txHash, plain.txHash);
+    }
+    wire.length = outputs;
+    [wire appendVarInt:UINT64_MAX];
+    [wire appendUInt32:0];
+    XCTAssertNil([BTTx transactionWithMessage:wire]);
+}
+
+- (void)testPeerRejectsIncompleteMessagesWithoutWaitingForAnotherFrame {
+    for (NSString *type in @[MSG_TX, MSG_MERKLEBLOCK, MSG_INV, MSG_GETDATA, MSG_NOTFOUND]) {
+        BTPeer *peer = [BTPeer new];
+        [peer setValue:@(BTPeerStatusConnected) forKey:@"status"];
+        XCTAssertNoThrow([peer processMessage:@"01".hexToData type:type]);
+        XCTAssertTrue(peer.connectionFailed, @"%@", type);
+        XCTAssertEqual(peer.status, BTPeerStatusDisconnected, @"%@", type);
+    }
+    BTPeer *peer = [BTPeer new];
+    [peer setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    [peer processMessage:@"00".hexToData type:MSG_INV];
+    XCTAssertEqual(peer.status, BTPeerStatusConnected);
+    // A truncated diagnostic should not evict an otherwise healthy peer.
+    XCTAssertNoThrow([peer processMessage:@"01".hexToData type:MSG_REJECT]);
+    XCTAssertEqual(peer.status, BTPeerStatusConnected);
+    XCTAssertFalse(peer.connectionFailed);
+    // A valid header alone is not a complete filtered block.
+    [peer processMessage:self.headers.firstObject type:MSG_MERKLEBLOCK];
+    XCTAssertTrue(peer.connectionFailed);
+    XCTAssertEqual(peer.status, BTPeerStatusDisconnected);
+}
+
+- (void)testPeerChecksPayloadSizeBeforeReadingIt {
+    for (NSString *type in @[MSG_TX, MSG_MERKLEBLOCK]) {
+        for (NSNumber *size in @[@4000001, @(MAX_MSG_LENGTH + 1)]) {
+            // Only a header is available, so an accepted peer should wait for more data.
+            NSMutableData *header = [NSMutableData data];
+            [header appendUInt32:BITCOIN_MAGIC_NUMBER];
+            [header appendNullPaddedString:type length:12];
+            [header appendUInt32:size.unsignedIntValue];
+            [header appendUInt32:0];
+            NSInputStream *stream = [NSInputStream inputStreamWithData:header];
+            BTPeer *peer = [BTPeer new];
+            [peer setValue:@(BTPeerStatusConnected) forKey:@"status"];
+            [peer setValue:stream forKey:@"inputStream"];
+            [peer setValue:[NSMutableData data] forKey:@"msgHeader"];
+            [peer setValue:[NSMutableData data] forKey:@"msgPayload"];
+            [stream open];
+            [peer stream:stream handleEvent:NSStreamEventHasBytesAvailable];
+            [stream close];
+            BOOL tooLarge = size.unsignedIntValue > MAX_MSG_LENGTH;
+            XCTAssertEqual(peer.connectionFailed, tooLarge);
+            XCTAssertEqual(peer.status, tooLarge ? BTPeerStatusDisconnected : BTPeerStatusConnected);
+        }
+    }
+}
+
+- (void)testLocalRelevanceExceptionPreservesPeerAndTransactionRelay {
+    HeaderTestManager *manager = [HeaderTestManager new];
+    manager.running = YES;
+    manager.registered = [NSMutableArray array];
+    HeaderTestPeer *peer = [HeaderTestPeer new];
+    peer.delegate = manager;
+    [peer setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    [peer setValue:@(MAX_UNRELATED_TX_RELAY_COUNT) forKey:@"unrelatedTxRelayCount"];
+    NSData *message = @"010000000101000000000000000000000000000000000000000000000000000000000000000000000000ffffffff011027000000000000015100000000".hexToData;
+    [peer requestRelayTransaction:message.SHA256_2];
+    XCTAssertFalse(peer.isIdleForReplacement);
+
+    Method check = class_getInstanceMethod(BTAddressManager.class, @selector(isTxRelated:));
+    IMP stub = imp_implementationWithBlock(^BOOL(BTAddressManager *wallet, BTTx *tx) {
+        ((BTOut *)tx.outs.firstObject).hdAccountId = 42;
+        [NSException raise:NSInternalInconsistencyException format:@"Simulated local address lookup failure"];
+        return NO;
+    });
+    IMP original = method_setImplementation(check, stub);
+    @try {
+        XCTAssertNoThrow([peer processMessage:message type:MSG_TX]);
+        BTTx *dust = [BTTx transactionWithMessage:message];
+        ((BTOut *)dust.outs.firstObject).outValue = TX_MIN_OUTPUT_AMOUNT - 1;
+        XCTAssertNoThrow([peer processMessage:dust.toData type:MSG_TX]);
+    } @finally {
+        method_setImplementation(check, original);
+        imp_removeBlock(stub);
+    }
+    [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+    XCTAssertEqual(peer.status, BTPeerStatusConnected);
+    XCTAssertFalse(peer.connectionFailed);
+    XCTAssertTrue(peer.isIdleForReplacement);
+    XCTAssertEqualObjects([peer valueForKey:@"unrelatedTxRelayCount"], @(MAX_UNRELATED_TX_RELAY_COUNT));
+    XCTAssertEqualObjects(manager.registered, (@[@[message.SHA256_2, @NO]]));
+    XCTAssertEqual(((BTOut *)manager.lastRegisteredTx.outs.firstObject).hdAccountId, 0);
+}
+
+- (void)testPeerDecoderFailureOnlyRetiresThatConnection {
+    DiscoveryTestManager *manager = [DiscoveryTestManager new];
+    [self isolatePeerCache];
+    manager.running = YES;
+    manager.pendingLimits = [NSMutableArray array];
+    BTPeer *bad = [[FailingDecodePeer alloc] initWithAddress:1 port:8333 timestamp:0 services:1];
+    BTPeer *good = [[BTPeer alloc] initWithAddress:2 port:8333 timestamp:0 services:1];
+    [BTPeerProvider.instance addPeers:@[bad, good]];
+    bad.delegate = good.delegate = manager;
+    for (BTPeer *peer in @[bad, good]) [peer setValue:@(BTPeerStatusConnected) forKey:@"status"];
+    [[manager valueForKey:@"mutableConnectedPeers"] addObjectsFromArray:@[bad, good]];
+    [bad setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+    [bad acceptMessage:NSData.data type:MSG_TX];
+    [self drainPeerLoop];
+    [self drainPeerLoop]; // The disconnect callback is scheduled while processing the message.
+    XCTAssertTrue(bad.connectionFailed);
+    XCTAssertEqual(bad.status, BTPeerStatusDisconnected);
+    NSOperationQueue *queue = [manager valueForKey:@"q"];
+    [queue waitUntilAllOperationsAreFinished];
+    XCTAssertEqualObjects(BTPeerProvider.instance.getAllPeers, (@[good]));
+    XCTAssertEqualObjects(manager.connectedPeers, [NSSet setWithObject:good]);
+    XCTAssertEqual(good.status, BTPeerStatusConnected);
     manager.pendingLimits = nil;
     [manager stop];
     [queue waitUntilAllOperationsAreFinished];

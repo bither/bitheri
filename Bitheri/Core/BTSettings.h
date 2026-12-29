@@ -115,6 +115,7 @@
 
 #define HEADER_LENGTH      24
 #define MAX_MSG_LENGTH     0x02000000
+#define BT_MAX_BLOCK_BASE_SIZE 1000000u // Bounds object counts, excluding witness data.
 #define MAX_GETDATA_HASHES 50000
 #define ENABLED_SERVICES   0     // we don't provide full blocks to remote nodes
 #define PROTOCOL_VERSION   70013

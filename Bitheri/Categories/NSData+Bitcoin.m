@@ -50,22 +50,22 @@
 @implementation NSData (Bitcoin)
 
 - (uint8_t)UInt8AtOffset:(NSUInteger)offset {
-    if (self.length < offset + sizeof(uint8_t)) return 0;
+    if (offset >= self.length) return 0;
     return *((const uint8_t *) self.bytes + offset);
 }
 
 - (uint16_t)UInt16AtOffset:(NSUInteger)offset {
-    if (self.length < offset + sizeof(uint16_t)) return 0;
+    if (offset > self.length || self.length - offset < sizeof(uint16_t)) return 0;
     return CFSwapInt16LittleToHost(*(const uint16_t *) ((const uint8_t *) self.bytes + offset));
 }
 
 - (uint32_t)UInt32AtOffset:(NSUInteger)offset {
-    if (self.length < offset + sizeof(uint32_t)) return 0;
+    if (offset > self.length || self.length - offset < sizeof(uint32_t)) return 0;
     return CFSwapInt32LittleToHost(*(const uint32_t *) ((const uint8_t *) self.bytes + offset));
 }
 
 - (uint64_t)UInt64AtOffset:(NSUInteger)offset {
-    if (self.length < offset + sizeof(uint64_t)) return 0;
+    if (offset > self.length || self.length - offset < sizeof(uint64_t)) return 0;
     return CFSwapInt64LittleToHost(*(const uint64_t *) ((const uint8_t *) self.bytes + offset));
 }
 
@@ -92,25 +92,25 @@
 }
 
 - (NSData *)hashAtOffset:(NSUInteger)offset {
-    if (self.length < offset + CC_SHA256_DIGEST_LENGTH) return nil;
+    if (offset > self.length || self.length - offset < CC_SHA256_DIGEST_LENGTH) return nil;
     return [self subdataWithRange:NSMakeRange(offset, CC_SHA256_DIGEST_LENGTH)];
 }
 
 - (NSString *)stringAtOffset:(NSUInteger)offset length:(NSUInteger *)length {
-    NSUInteger ll, l = [self varIntAtOffset:offset length:&ll];
-
-    if (length) *length = ll + l;
-    if (ll == 0 || self.length < offset + ll + l) return nil;
-    return [[NSString alloc] initWithBytes:(const char *) self.bytes + offset + ll length:l
-                                  encoding:NSUTF8StringEncoding];
+    NSData *data = [self dataAtOffset:offset length:length];
+    return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
 }
 
 - (NSData *)dataAtOffset:(NSUInteger)offset length:(NSUInteger *)length {
-    NSUInteger ll, l = [self varIntAtOffset:offset length:&ll];
-
-    if (length) *length = ll + l;
-    if (ll == 0 || self.length < offset + ll + l) return nil;
-    return [self subdataWithRange:NSMakeRange(offset + ll, l)];
+    NSUInteger prefix = 0;
+    uint64_t size = [self varIntAtOffset:offset length:&prefix];
+    if (offset > self.length || prefix > self.length - offset || size > self.length - offset - prefix) {
+        // A caller iterating over length-prefixed fields must advance past a truncated tail.
+        if (length) *length = offset < self.length ? self.length - offset : 0;
+        return nil;
+    }
+    if (length) *length = prefix + (NSUInteger)size;
+    return [self subdataWithRange:NSMakeRange(offset + prefix, (NSUInteger)size)];
 }
 
 - (NSArray *)scriptDataElements {

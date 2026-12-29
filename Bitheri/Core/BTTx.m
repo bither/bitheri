@@ -147,6 +147,9 @@
     
     NSUInteger verSize = sizeof(uint32_t);
     if (verSize > message.length) { return nil; }
+    const NSUInteger lockOffset = message.length - sizeof(uint32_t);
+    // Only inputs and outputs use the base-size budget. Witness data can follow them.
+    const NSUInteger baseEnd = MIN(lockOffset, BT_MAX_BLOCK_BASE_SIZE);
     [tx appendData:[message subdataWithRange:NSMakeRange(0, verSize)]];
     _txVer = [message UInt32AtOffset:off]; // tx version
     off += verSize;
@@ -158,18 +161,20 @@
             isWitness = YES;
             off += sizeof(uint8_t);
             count = [message varIntAtOffset:off length:&l];
-            if (count == 0) return nil;
         }
     }  // at least one input is required
-    if (off + l > message.length) { return nil; }
+    if (!count || off + l > baseEnd) return nil;
     [tx appendData:[message subdataWithRange:NSMakeRange(off, l)]];
     off += l;
+    const NSUInteger minInputSize = CC_SHA256_DIGEST_LENGTH + 2 * sizeof(uint32_t) + 1;
+    if (count > (baseEnd - off) / minInputSize) return nil;
     NSUInteger insBeginIndex = off;
     
     NSString *address = nil;
     NSData *d = nil;
     
     for (NSUInteger i = 0; i < count; i++) { // inputs
+        if (baseEnd - off < minInputSize) return nil;
         BTIn *in = [BTIn new];
         d = [message hashAtOffset:off]; // input tx hash
         if (!d) return nil; // required
@@ -179,7 +184,8 @@
         off += sizeof(uint32_t);
         in.inScript = nil;
         d = [message dataAtOffset:off length:&l];
-        in.inSignature = d ?: nil;
+        if (!d || l > baseEnd - off - sizeof(uint32_t)) return nil;
+        in.inSignature = d;
         off += l;
         in.inSequence = [message UInt32AtOffset:off];
         in.tx = self;
@@ -191,12 +197,16 @@
     count = [message varIntAtOffset:off length:&l]; // output count
     off += l;
     
-    for (NSUInteger i = 0; i < count; i++) { // outputs
+    const NSUInteger minOutputSize = sizeof(uint64_t) + 1;
+    if (off > baseEnd || count > (baseEnd - off) / minOutputSize) return nil;
+    for (NSUInteger i = 0; i < count; i++) @autoreleasepool { // outputs
+        if (baseEnd - off < minOutputSize) return nil;
         BTOut *out = [BTOut new];
         out.outValue = [message UInt64AtOffset:off];
         off += sizeof(uint64_t);
         d = [message dataAtOffset:off length:&l];
-        out.outScript = d ?: nil;
+        if (!d || l > baseEnd - off) return nil;
+        out.outScript = d;
         off += l;
         address = [[[BTScript alloc] initWithProgram:d] getToAddress];
         out.outAddress = address ?: nil;
@@ -204,13 +214,12 @@
         out.outSn = self.outs.count;
         [self.outs addObject:out];
     }
-    if (off > message.length) { return nil; }
     [tx appendData:[message subdataWithRange:NSMakeRange(insBeginIndex, off - insBeginIndex)]];
     
     NSUInteger witnessIndex = off;
     
     NSUInteger txLockTimeSize = sizeof(uint32_t);
-    off = message.length - txLockTimeSize;
+    off = lockOffset;
     [tx appendData:[message subdataWithRange:NSMakeRange(off, txLockTimeSize)]];
     _txHash = tx.SHA256_2;
     
@@ -221,26 +230,22 @@
     for (BTIn *in in _ins) {
         in.txHash = _txHash;
         if (isWitness) {
-            uint64_t pref = [message varIntAtOffset:off length:&l];
-            if (pref == 0) {
+            uint64_t items = [message varIntAtOffset:off length:&l];
+            if (l > lockOffset - off || items > lockOffset - off - l) return nil;
+            off += l;
+            for (uint64_t i = 0; i < items; i++) {
+                uint64_t size = [message varIntAtOffset:off length:&l];
+                if (l > lockOffset - off || size > lockOffset - off - l) return nil;
                 off += l;
-                continue;
-            }
-            if (pref == 2) {
-                off += l;
-                d = [message dataAtOffset:off length:&l];
-                if (!d) continue;
-                off += l;
-                d = [message dataAtOffset:off length:&l];
-                if (!d) continue;
-                off += l;
-                if (in.inSignature == NULL || in.inSignature.length == 0) {
+                if (items == 2 && i == 1 && !in.inSignature.length) {
+                    d = [message subdataWithRange:NSMakeRange(off, (NSUInteger)size)];
                     NSData *pubkeyHash = [d hash160];
                     BTScriptBuilder *scriptBuilder = [[BTScriptBuilder alloc] init];
                     [scriptBuilder smallNum:0];
                     [scriptBuilder data:pubkeyHash];
                     in.inSignature = [[scriptBuilder build] program];
                 }
+                off += (NSUInteger)size;
             }
         }
     }

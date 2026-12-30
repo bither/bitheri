@@ -372,7 +372,6 @@ static SyntheticSyncHeader *syncHeader(uint32_t index, NSData *parent, uint32_t 
 
 @interface BTHDAccount (ChangeTests)
 - (NSString *)getNewChangeAddressForPathType:(PathType)path;
-- (void)updateBalance;
 @end
 
 @interface SegwitTestAccount : BTHDAccount
@@ -872,9 +871,14 @@ static SyntheticSyncHeader *syncHeader(uint32_t index, NSData *parent, uint32_t 
 }
 
 - (void)withTestHDAccount:(void (^)(SegwitTestAccount *, FMDatabaseQueue *))test {
+    [self withTestHDAccountOnDisk:NO run:test];
+}
+
+- (void)withTestHDAccountOnDisk:(BOOL)onDisk run:(void (^)(SegwitTestAccount *, FMDatabaseQueue *))test {
     BTDatabaseManager *schema = [BTDatabaseManager instance];
     FMDatabaseQueue *txQueue = schema.getTxDbQueue, *addressQueue = schema.getAddressDbQueue;
-    FMDatabaseQueue *queue = [FMDatabaseQueue databaseQueueWithPath:@":memory:"];
+    NSString *path = onDisk ? [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString] : @":memory:";
+    FMDatabaseQueue *queue = [FMDatabaseQueue databaseQueueWithPath:path];
     [queue inDatabase:^(FMDatabase *db) {
         for (NSString *key in @[@"txsSql", @"insSql", @"outsSql", @"addressesTxsSql", @"blocksSql", @"hdAccountSql",
                                  @"hdAccountSegwitPubSql", @"hdAccountAddressSql"]) {
@@ -896,6 +900,7 @@ static SyntheticSyncHeader *syncHeader(uint32_t index, NSData *parent, uint32_t 
         [schema setValue:txQueue forKey:@"txQueue"];
         [schema setValue:addressQueue forKey:@"addressQueue"];
         [queue close];
+        if (onDisk) XCTAssertTrue([NSFileManager.defaultManager removeItemAtPath:path error:nil]);
     }
 }
 
@@ -5724,6 +5729,407 @@ static int countRestoreStatements(unsigned mask, void *context, void *statement,
         }];
         XCTAssertTrue(completed);
     }
+}
+
+- (void)withMonitoredAccountSynced:(BOOL)synced run:(void (^)(BTAddressManager *, BTHDAccount *, FMDatabaseQueue *))test {
+    if (![self loadAddressesForWalletBatch]) return;
+    [self withTestHDAccountOnDisk:YES run:^(SegwitTestAccount *account, FMDatabaseQueue *queue) {
+        [account supplyEnoughKeys:synced];
+        BTAddressManager *wallet = [BTAddressManager new];
+        wallet.hdAccountMonitored = account;
+        wallet.isReady = YES;
+        test(wallet, account, queue);
+    }];
+}
+
+- (NSData *)receiptTo:(NSString *)first and:(NSString *)second outputs:(unsigned)count {
+    BTTx *tx = [BTTx new];
+    [tx addInputHash:@"7a".hexToData.SHA256_2 index:count script:nil signature:@"51".hexToData sequence:UINT32_MAX];
+    for (unsigned i = 2; i < count; i++) {
+        [tx addOutputAddress:@"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa" amount:1000];
+    }
+    [tx addOutputAddress:first amount:11000];
+    [tx addOutputAddress:second amount:3000];
+    return tx.toData;
+}
+
+- (BTTx *)historyForReceipt:(NSData *)wire spentIndex:(unsigned)index {
+    BTTx *tx = [BTTx transactionWithMessage:wire];
+    tx.blockNo = 100;
+    for (BTOut *out in tx.outs) out.outStatus = reloadUnspent;
+    BTOut *spentOut = [tx getOut:index];
+    NSDictionary *details = @{@"value": @(spentOut.outValue), @"script_hex": [NSString hexWithData:spentOut.outScript],
+                              @"is_spent": @YES};
+    BTOut *reported = [[BTOut alloc] initWithTx:tx blockchairJsonObject:details];
+    reported.outSn = index;
+    tx.outs[index] = reported;
+    return tx;
+}
+
+- (void)testMonitoredReceiptsKeepOriginalIndexesAndNotifyOnce {
+    [self withMonitoredAccountSynced:YES run:^(BTAddressManager *wallet, BTHDAccount *account, FMDatabaseQueue *queue) {
+        NSString *first = [account addressForPath:EXTERNAL_ROOT_PATH atIndex:0].address;
+        NSString *second = [account addressForPath:EXTERNAL_ROOT_PATH atIndex:1].address;
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        NSMutableArray *deltas = [NSMutableArray array];
+        id observer = [center addObserverForName:BitherBalanceChangedNotification object:nil queue:nil
+                usingBlock:^(NSNotification *note) {
+            NSArray *info = note.object;
+            if ([info.firstObject isEqual:kHDAccountMonitoredPlaceHolder]) [deltas addObject:info[1]];
+        }];
+        @try {
+            uint64_t total = 0;
+            for (NSNumber *size in @[@5, @6, @100]) {
+                unsigned count = size.unsignedIntValue;
+                NSData *wire = [self receiptTo:first and:second outputs:count];
+                BTTx *receipt = [BTTx transactionWithMessage:wire];
+                XCTAssertTrue([wallet registerTx:receipt withTxNotificationType:txReceive confirmed:NO]);
+                BTTx *stored = [BTTxProvider.instance getTxDetailByTxHash:receipt.txHash];
+                XCTAssertEqual(stored.outs.count, count > COMPRESS_OUT_NUM ? 2u : count);
+                XCTAssertEqualObjects([stored getOut:count - 2].outAddress, first);
+                XCTAssertEqualObjects([stored getOut:count - 1].outAddress, second);
+                total += 14000;
+                XCTAssertEqual(account.balance, total);
+                XCTAssertTrue([wallet registerTx:[BTTx transactionWithMessage:wire] withTxNotificationType:txReceive confirmed:YES]);
+                [BTTxProvider.instance confirmTx:@[receipt.txHash] withBlockNo:100];
+                XCTAssertEqual([BTHDAccountAddressProvider.instance getHDAccountConfirmedBalance:1], total);
+                XCTAssertEqualObjects(deltas, @[@14000]);
+                [deltas removeAllObjects];
+            }
+        } @finally {
+            [center removeObserver:observer];
+        }
+    }];
+}
+
+- (void)testMonitoredReplayCompletesOldHistoryWithoutRestoringSpentOutputs {
+    for (NSNumber *sameAccount in @[@NO, @YES]) {
+        [self withMonitoredAccountSynced:YES run:^(BTAddressManager *wallet, BTHDAccount *account, FMDatabaseQueue *queue) {
+            NSString *first = sameAccount.boolValue ? [account addressForPath:EXTERNAL_ROOT_PATH atIndex:0].address
+                                                   : @"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3";
+            if (!sameAccount.boolValue) [wallet.addressesSet addObject:first];
+            NSString *second = [account addressForPath:EXTERNAL_ROOT_PATH atIndex:1].address;
+            NSData *wire = [self receiptTo:first and:second outputs:6];
+            BTTx *history = [self historyForReceipt:wire spentIndex:4];
+            BTTxProvider *provider = BTTxProvider.instance;
+            [provider addTxs:[wallet compressTxsForApi:@[history] andAddress:first]];
+            XCTAssertNil([provider getOutByTxHash:history.txHash andOutSn:5]);
+            [queue close]; // Reopen a partial history with no spending transaction.
+            for (int pass = 0; pass < 2; pass++) {
+                XCTAssertTrue([wallet registerTx:[BTTx transactionWithMessage:wire] withTxNotificationType:txReceive confirmed:YES]);
+                XCTAssertEqual([provider getOutByTxHash:history.txHash andOutSn:4].outStatus, reloadSpent);
+                XCTAssertEqualObjects([provider getOutByTxHash:history.txHash andOutSn:5].outAddress, second);
+                XCTAssertEqual([provider getConfirmedBalanceWithAddress:first], 0u);
+                XCTAssertEqual(account.balance, 3000u);
+            }
+        }];
+    }
+}
+
+- (void)testUncompressedLegacyReceiptDoesNotFreezeAnInferredSpend {
+    [self withMonitoredAccountSynced:YES run:^(BTAddressManager *wallet, BTHDAccount *account, FMDatabaseQueue *queue) {
+        NSString *mine = [account addressForPath:EXTERNAL_ROOT_PATH atIndex:0].address;
+        NSString *other = @"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3";
+        [wallet.addressesSet addObject:other];
+        NSData *wire = [self receiptTo:mine and:other outputs:5];
+        BTTx *history = [BTTx transactionWithMessage:wire];
+        history.blockNo = 100;
+        NSDictionary *details = @{@"value": @11000, @"script_hex": [NSString hexWithData:[history getOut:3].outScript]};
+        BTOut *out = [[BTOut alloc] initWithTx:history outDict:details unspentOutAddress:other];
+        out.outSn = 3;
+        history.outs[3] = out;
+        XCTAssertEqual(out.outStatus, reloadSpent);
+        // A pre-import address page has no account ID and no explicit spent_by_tx.
+        [BTTxProvider.instance addTxs:@[history]];
+        [queue inDatabase:^(FMDatabase *db) {
+            XCTAssertTrue([db executeUpdate:@"update outs set hd_account_id=null"]);
+        }];
+        [queue close];
+        XCTAssertTrue([wallet registerTx:[BTTx transactionWithMessage:wire] withTxNotificationType:txReceive confirmed:YES]);
+        XCTAssertEqual([BTTxProvider.instance getOutByTxHash:history.txHash andOutSn:3].outStatus, unspent);
+        XCTAssertEqual(account.balance, 11000u);
+    }];
+}
+
+- (void)testMonitoredHistoryUsesOriginalOutputNumbersAndExplicitSpends {
+    [self withMonitoredAccountSynced:YES run:^(BTAddressManager *wallet, BTHDAccount *account, FMDatabaseQueue *queue) {
+        NSString *mine = [account addressForPath:EXTERNAL_ROOT_PATH atIndex:0].address;
+        NSString *other = @"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+        NSData *wire = [self receiptTo:mine and:mine outputs:6];
+        BTTx *receipt = [BTTx transactionWithMessage:wire];
+        XCTAssertTrue([wallet registerTx:receipt withTxNotificationType:txReceive confirmed:YES]);
+        [BTTxProvider.instance confirmTx:@[receipt.txHash] withBlockNo:100];
+        // Four imported outputs, but only two monitored outputs in the database.
+        BTTx *page = [self historyForReceipt:wire spentIndex:3];
+        [BTTxProvider.instance addTxs:[wallet compressTxsForApi:@[page] andAddress:other]];
+        XCTAssertEqual([BTTxProvider.instance getOutByTxHash:receipt.txHash andOutSn:3].outStatus, reloadSpent);
+        XCTAssertEqual(account.balance, 14000u);
+
+        // The same HD address can subsequently be imported as a standalone address.
+        [wallet.addressesSet addObject:mine];
+        page = [self historyForReceipt:wire spentIndex:4];
+        BTAddress *address = [BTAddress new];
+        [address setValue:mine forKey:@"address"];
+        XCTAssertTrue([address initTxs:[wallet compressTxsForApi:@[page] andAddress:mine]]);
+        XCTAssertEqual([BTTxProvider.instance getConfirmedBalanceWithAddress:mine], 3000u);
+        XCTAssertEqual(account.balance, 3000u);
+    }];
+}
+
+- (void)testMonitoredHistoryOutsideRemainingUTXOsDoesNotAdvanceChange {
+    [self withMonitoredAccountSynced:YES run:^(BTAddressManager *wallet, BTHDAccount *account, FMDatabaseQueue *queue) {
+        NSString *last = [account addressForPath:INTERNAL_ROOT_PATH atIndex:99].address;
+        NSString *other = @"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3";
+        [wallet.addressesSet addObject:other];
+        NSData *wire = [self receiptTo:last and:other outputs:6];
+        BTTx *page = [self historyForReceipt:wire spentIndex:4];
+        BTTxProvider *provider = BTTxProvider.instance;
+        [provider addTxs:[wallet compressTxsForApi:@[page] andAddress:other]];
+        XCTAssertTrue([wallet registerTx:[BTTx transactionWithMessage:wire] withTxNotificationType:txReceive confirmed:YES]);
+        XCTAssertEqual([provider getOutByTxHash:page.txHash andOutSn:4].outStatus, reloadSpent);
+        XCTAssertNotNil([account getNewChangeAddressForPathType:INTERNAL_ROOT_PATH]);
+        XCTAssertEqual([provider getConfirmedBalanceWithAddress:other], 3000u);
+        XCTAssertEqual(account.balance, 0u);
+    }];
+}
+
+- (void)testStandaloneHistoryRefreshesMonitoredBalanceAfterPartialReplay {
+    [self withMonitoredAccountSynced:YES run:^(BTAddressManager *wallet, BTHDAccount *account, FMDatabaseQueue *queue) {
+        NSString *first = [account addressForPath:EXTERNAL_ROOT_PATH atIndex:0].address;
+        NSString *shared = [account addressForPath:EXTERNAL_ROOT_PATH atIndex:1].address;
+        NSData *wire = [self receiptTo:first and:shared outputs:6];
+        // The old history page stored only the second receipt. A peer fills the gap after restart.
+        BTTx *old = [BTTx transactionWithMessage:wire];
+        old.blockNo = 100;
+        for (BTOut *out in old.outs) out.outStatus = reloadUnspent;
+        XCTAssertTrue([account initTxs:[wallet compressTxsForApi:@[old] andAddress:shared]]);
+        XCTAssertEqual(account.balance, 3000u);
+        XCTAssertNil([BTTxProvider.instance getOutByTxHash:old.txHash andOutSn:4]);
+        [queue close];
+        XCTAssertTrue([wallet registerTx:[BTTx transactionWithMessage:wire] withTxNotificationType:txReceive confirmed:YES]);
+        XCTAssertEqual(account.balance, 14000u);
+
+        [wallet.addressesSet addObject:shared];
+        BTAddress *address = [BTAddress new];
+        [address setValue:shared forKey:@"address"];
+        BTTx *page = [self historyForReceipt:wire spentIndex:4];
+        XCTAssertTrue([address initTxs:[wallet compressTxsForApi:@[page] andAddress:shared]]);
+        XCTAssertEqual(address.balance, 3000u);
+        XCTAssertEqual([BTHDAccountAddressProvider.instance getHDAccountConfirmedBalance:1], 3000u);
+        XCTAssertEqual(account.balance, 3000u);
+        XCTAssertTrue([wallet registerTx:[BTTx transactionWithMessage:wire] withTxNotificationType:txReceive confirmed:YES]);
+        XCTAssertEqual(account.balance, 3000u);
+        XCTAssertEqual([BTTxProvider.instance getOutByTxHash:old.txHash andOutSn:4].outStatus, reloadSpent);
+    }];
+}
+
+- (void)testSharedAddressSpendOutsideHistoryKeepsChangeAvailable {
+    for (NSNumber *hdImport in @[@NO, @YES]) {
+        [self withMonitoredAccountSynced:YES run:^(BTAddressManager *wallet, BTHDAccount *account, FMDatabaseQueue *queue) {
+            NSString *last = [account addressForPath:INTERNAL_ROOT_PATH atIndex:99].address;
+            NSString *shared = [account addressForPath:EXTERNAL_ROOT_PATH atIndex:1].address;
+            [wallet.addressesSet addObject:shared];
+            BTTx *fund = [BTTx new];
+            fund.txHash = @"19".hexToData.SHA256_2;
+            fund.blockNo = 80;
+            [fund addOutputAddress:[account addressForPath:EXTERNAL_ROOT_PATH atIndex:0].address amount:100000];
+            [BTHDAccountAddressProvider.instance updateOutHDAccountId:fund];
+            XCTAssertTrue([BTTxProvider.instance saveTransaction:fund]);
+            NSString *change = [account getNewChangeAddressForPathType:INTERNAL_ROOT_PATH];
+            XCTAssertNotNil(change);
+
+            NSData *wire = [self receiptTo:last and:shared outputs:6];
+            BTTx *page = [self historyForReceipt:wire spentIndex:4];
+            NSArray *history = [wallet compressTxsForApi:@[page] andAddress:shared];
+            if (hdImport.boolValue) {
+                XCTAssertTrue([account initTxs:history]);
+            } else {
+                BTAddress *address = [BTAddress new];
+                [address setValue:shared forKey:@"address"];
+                XCTAssertTrue([address initTxs:history]);
+            }
+            [queue close];
+            XCTAssertTrue([wallet registerTx:[BTTx transactionWithMessage:wire] withTxNotificationType:txReceive confirmed:YES]);
+            XCTAssertEqual([BTHDAccountAddressProvider.instance getHDAccountConfirmedBalance:1], 103000u);
+            XCTAssertEqualObjects([account getNewChangeAddressForPathType:INTERNAL_ROOT_PATH], change);
+            NSError *error = nil;
+            BTTx *payment = [account newTxToAddress:@"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa" withAmount:20000
+                                           pathType:INTERNAL_ROOT_PATH dynamicFeeBase:1000 andError:&error];
+            XCTAssertNotNil(payment, @"HD import %@, error %@", hdImport, error);
+        }];
+    }
+}
+
+- (void)testMonitoredImportOfSharedAddressReportsBalanceDelta {
+    [self withMonitoredAccountSynced:NO run:^(BTAddressManager *wallet, BTHDAccount *account, FMDatabaseQueue *queue) {
+        NSString *shared = [account addressForPath:EXTERNAL_ROOT_PATH atIndex:0].address;
+        [wallet.addressesSet addObject:shared];
+        BTTx *page = [self historyForReceipt:[self receiptTo:shared and:shared outputs:6] spentIndex:4];
+        NSMutableArray *deltas = [NSMutableArray array];
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        id observer = [center addObserverForName:BitherBalanceChangedNotification object:nil queue:nil
+                usingBlock:^(NSNotification *note) {
+            NSArray *info = note.object;
+            if ([info.firstObject isEqual:kHDAccountMonitoredPlaceHolder] && [info.lastObject isEqual:@(txFromApi)]) {
+                [deltas addObject:info[1]];
+            }
+        }];
+        @try {
+            XCTAssertEqual(account.balance, 0u);
+            XCTAssertTrue([account initTxs:[wallet compressTxsForApi:@[page] andAddressArr:@[shared]]]);
+            XCTAssertEqual(account.balance, 3000u);
+            XCTAssertEqualObjects(deltas, @[@3000]);
+        } @finally {
+            [center removeObserver:observer];
+        }
+    }];
+}
+
+- (void)checkReplayFillingStandaloneOutputForPath:(PathType)path {
+    [self withMonitoredAccountSynced:YES run:^(BTAddressManager *wallet, BTHDAccount *account, FMDatabaseQueue *queue) {
+        PathType otherPath = path == INTERNAL_ROOT_PATH ? EXTERNAL_ROOT_PATH : INTERNAL_ROOT_PATH;
+        NSString *last = [account addressForPath:path atIndex:99].address;
+        NSString *requested = [account addressForPath:otherPath atIndex:1].address;
+        NSString *standalone = @"1BsTwoMaX3aYx9Nc8GdgHZzzAGmG669bC3";
+        NSString *other = @"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+        BTTxProvider *provider = BTTxProvider.instance;
+        BTTx *fund = [BTTx new];
+        fund.txHash = @"19".hexToData.SHA256_2;
+        fund.blockNo = 80;
+        [fund addOutputAddress:[account addressForPath:otherPath atIndex:0].address amount:100000];
+        [BTHDAccountAddressProvider.instance updateOutHDAccountId:fund];
+        [provider add:fund];
+
+        BTTx *tx = [BTTx new];
+        [tx addInputHash:@"7a".hexToData.SHA256_2 index:6 script:nil signature:@"51".hexToData sequence:UINT32_MAX];
+        for (int i = 0; i < 3; ++i) [tx addOutputAddress:other amount:1000 + i];
+        [tx addOutputAddress:standalone amount:2000];
+        [tx addOutputAddress:last amount:11000];
+        [tx addOutputAddress:requested amount:3000];
+        NSData *wire = tx.toData;
+        BTTx *page = [self historyForReceipt:wire spentIndex:4];
+        XCTAssertTrue([account initTxs:[wallet compressTxsForApi:@[page] andAddressArr:@[requested]]]);
+        [account supplyEnoughKeys:YES];
+        XCTAssertNil([provider getOutByTxHash:page.txHash andOutSn:3]);
+        XCTAssertEqual([provider getOutByTxHash:page.txHash andOutSn:4].outStatus, reloadSpent);
+        XCTAssertEqual(account.balance, 103000u);
+        [queue close];
+
+        // A replay with no missing wallet output must leave both address chains unchanged.
+        XCTAssertTrue([wallet registerTx:[BTTx transactionWithMessage:wire] withTxNotificationType:txReceive confirmed:YES]);
+        NSString *change = [account getNewChangeAddressForPathType:INTERNAL_ROOT_PATH];
+        NSString *receiving = account.address;
+        XCTAssertNotNil(change);
+        XCTAssertNotNil(receiving);
+        NSError *error = nil;
+        XCTAssertNotNil([account newTxToAddress:other withAmount:20000 pathType:INTERNAL_ROOT_PATH dynamicFeeBase:1000 andError:&error]);
+
+        // Only the standalone address needs an additional output from this same transaction.
+        [wallet.addressesSet addObject:standalone];
+        for (int i = 0; i < 2; i++) {
+            XCTAssertTrue([wallet registerTx:[BTTx transactionWithMessage:wire] withTxNotificationType:txReceive confirmed:YES]);
+            [queue close];
+            XCTAssertEqual([provider getConfirmedBalanceWithAddress:standalone], 2000u);
+            XCTAssertEqual([provider getOutByTxHash:page.txHash andOutSn:4].outStatus, reloadSpent);
+            XCTAssertEqual([BTHDAccountAddressProvider.instance getHDAccountConfirmedBalance:1], 103000u);
+            XCTAssertEqualObjects(account.address, receiving);
+            XCTAssertEqualObjects([account getNewChangeAddressForPathType:INTERNAL_ROOT_PATH], change);
+            error = nil;
+            BTTx *payment = [account newTxToAddress:other withAmount:20000 pathType:INTERNAL_ROOT_PATH
+                                      dynamicFeeBase:1000 andError:&error];
+            XCTAssertNotNil(payment, @"pass %d, code %ld", i, (long)error.code);
+        }
+    }];
+}
+
+- (void)testPeerBackfillForStandaloneAddressKeepsMonitoredChange {
+    [self checkReplayFillingStandaloneOutputForPath:INTERNAL_ROOT_PATH];
+}
+
+- (void)testPeerBackfillForStandaloneAddressKeepsMonitoredReceivingAddress {
+    [self checkReplayFillingStandaloneOutputForPath:EXTERNAL_ROOT_PATH];
+}
+
+- (void)testMonitoredReceiptDuringImportKeepsLookAheadPending {
+    [self withMonitoredAccountSynced:NO run:^(BTAddressManager *wallet, BTHDAccount *account, FMDatabaseQueue *queue) {
+        NSString *first = [account addressForPath:EXTERNAL_ROOT_PATH atIndex:0].address;
+        NSString *last = [account addressForPath:EXTERNAL_ROOT_PATH atIndex:99].address;
+        NSData *wire = [self receiptTo:first and:last outputs:6];
+        BTTx *receipt = [BTTx transactionWithMessage:wire];
+        XCTAssertTrue([wallet registerTx:receipt withTxNotificationType:txReceive confirmed:NO]);
+        [queue close];
+        BTHDAccountAddress *next = [account addressForPath:EXTERNAL_ROOT_PATH atIndex:100];
+        XCTAssertNotNil(next);
+        XCTAssertFalse(next.isSyncedComplete);
+
+        BTTx *page = [BTTx transactionWithMessage:wire];
+        NSMutableDictionary *details = [@{@"value": @11000, @"script_hex": [NSString hexWithData:[page getOut:4].outScript]} mutableCopy];
+        // The address mismatch alone is not evidence of a spend.
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass) details[@"spent_by_tx"] = [NSString hexWithHash:@"39".hexToData.SHA256_2];
+            page = [BTTx transactionWithMessage:wire];
+            BTOut *out = [[BTOut alloc] initWithTx:page outDict:details unspentOutAddress:last];
+            out.outSn = 4;
+            page.outs[4] = out;
+            XCTAssertTrue([account initTxs:[wallet compressTxsForApi:@[page] andAddressArr:@[last]]]);
+            XCTAssertEqual(account.balance, pass ? 3000u : 14000u);
+        }
+    }];
+}
+
+- (void)testConcurrentMonitoredReceiptAndHistoryKeepSpentOutputUnavailable {
+    [self withMonitoredAccountSynced:NO run:^(BTAddressManager *wallet, BTHDAccount *account, FMDatabaseQueue *queue) {
+        NSString *first = [account addressForPath:EXTERNAL_ROOT_PATH atIndex:0].address;
+        NSString *second = [account addressForPath:EXTERNAL_ROOT_PATH atIndex:1].address;
+        for (unsigned count = 6; count < 10; count++) {
+            NSData *wire = [self receiptTo:first and:second outputs:count];
+            BTTx *receipt = [BTTx transactionWithMessage:wire];
+            BTTx *history = [self historyForReceipt:wire spentIndex:count - 2];
+            dispatch_group_t both = dispatch_group_create();
+            dispatch_queue_t workers = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+            dispatch_group_async(both, workers, ^{
+                XCTAssertTrue([wallet registerTx:receipt withTxNotificationType:txReceive confirmed:YES]);
+            });
+            dispatch_group_async(both, workers, ^{
+                XCTAssertTrue([account initTxs:[wallet compressTxsForApi:@[history] andAddressArr:@[second]]]);
+                [account updateIssuedIndex:0 pathType:EXTERNAL_ROOT_PATH];
+                [account supplyEnoughKeys:NO];
+            });
+            if (dispatch_group_wait(both, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) {
+                XCTFail(@"Timed out waiting for peer and history writes");
+                return;
+            }
+            [BTTxProvider.instance confirmTx:@[receipt.txHash] withBlockNo:100];
+            XCTAssertEqual([BTTxProvider.instance getOutByTxHash:receipt.txHash andOutSn:count - 2].outStatus, reloadSpent);
+            XCTAssertEqual(account.balance, (count - 5) * 3000u);
+            XCTAssertEqual([BTHDAccountAddressProvider.instance getHDAccountConfirmedBalance:1], account.balance);
+        }
+    }];
+}
+
+- (void)testOnlyCompleteMonitoredReceiptsCanBeRelayedAfterRestart {
+    [self withMonitoredAccountSynced:YES run:^(BTAddressManager *wallet, BTHDAccount *account, FMDatabaseQueue *queue) {
+        NSString *mine = [account addressForPath:EXTERNAL_ROOT_PATH atIndex:0].address;
+        BTTx *complete = [BTTx transactionWithMessage:[self receiptTo:mine and:mine outputs:5]];
+        BTTx *partial = [BTTx transactionWithMessage:[self receiptTo:mine and:mine outputs:6]];
+        XCTAssertTrue([wallet registerTx:complete withTxNotificationType:txReceive confirmed:NO]);
+        XCTAssertTrue([wallet registerTx:partial withTxNotificationType:txReceive confirmed:NO]);
+        PaymentTestPeer *peer = [[PaymentTestPeer alloc] initWithAddress:1 port:8333 timestamp:0 services:8];
+        for (int pass = 0; pass < 2; pass++) {
+            [queue close];
+            BTPeerManager *manager = [BTPeerManager new];
+            manager.running = YES;
+            XCTAssertNotNil([manager valueForKey:@"publishedTx"][partial.txHash]);
+            XCTAssertNil([manager peer:peer requestedTransaction:partial.txHash]);
+            if (!pass) {
+                XCTAssertNotNil([manager peer:peer requestedTransaction:complete.txHash]);
+                [[manager valueForKey:@"q"] waitUntilAllOperationsAreFinished];
+                [queue inDatabase:^(FMDatabase *db) {
+                    XCTAssertTrue([db executeUpdate:@"update ins set in_signature=null"]);
+                }];
+            }
+        }
+    }];
 }
 
 - (void)testHistoryRefreshKeepsLiveSpendOutOfAddressAndHDInputs {

@@ -39,6 +39,8 @@
 #import "BTPeerManager.h"
 #import "BTBloomFilter.h"
 #import "BTTx.h"
+#import "BTIn.h"
+#import "BTOut.h"
 #import "BTAddressManager.h"
 #import <netdb.h>
 #import "BTPeerProvider.h"
@@ -1868,6 +1870,19 @@ static NSNumber *peerEndpoint(BTPeer *peer) {
     if (!self.running)
         return nil;
     BTTx *tx = [self publishedTransactionForHash:txHash];
+
+    // Cached HD receipts may have only wallet outputs. Use the stored transaction
+    // itself because the monitored account may not have loaded yet on restart.
+    if (tx && tx.source == 0) {
+        for (BTIn *input in tx.ins) {
+            if (![input.inSignature isKindOfClass:NSData.class] || input.prevTxHash.length != 32) return nil;
+        }
+        for (BTOut *out in tx.outs) {
+            if (out.hdAccountId <= 0) continue;
+            if (![tx.toSegwitTxHashData.SHA256_2 isEqualToData:txHash]) return nil;
+            break;
+        }
+    }
 
     if (tx) {
         // refresh bloom filter

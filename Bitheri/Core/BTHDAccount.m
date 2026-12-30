@@ -56,7 +56,7 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
 
 @interface BTHDAccount () {
     BOOL _isFromXRandom;
-    uint64_t _balance;
+    _Atomic(uint64_t) _balance;
     BOOL _hasSeed;
     NSInteger _preIssuedExternalIndex;
 }
@@ -467,7 +467,8 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
 }
 
 - (void)onNewTx:(BTTx *)tx andTxNotificationType:(TxNotificationType)txNotificationType {
-    [self supplyEnoughKeys:YES];
+    // A peer receipt must not mark new watch-only addresses scanned during import.
+    [self supplyEnoughKeys:txNotificationType != txReceive || self.hasPrivKey || self.isSyncComplete];
     [[NSNotificationCenter defaultCenter] postNotificationName:BitherBalanceChangedNotification object:@[self.hasPrivKey ? kHDAccountPlaceHolder : kHDAccountMonitoredPlaceHolder, @([self getDeltaBalance]), tx, @(txNotificationType)]];
 }
 
@@ -731,9 +732,21 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
 }
 
 - (void)supplyEnoughKeys:(BOOL)isSyncedComplete {
-    NSInteger currentIssuedExternalIndex = [self issuedExternalIndexForPathType:[self getCurrentExternalPathType]];
-    BOOL paymentAddressChanged = (_preIssuedExternalIndex != currentIssuedExternalIndex);
-    _preIssuedExternalIndex = currentIssuedExternalIndex;
+    BOOL paymentAddressChanged, refreshFilter;
+    // The issued index, gap calculation and inserts must agree across history and peer callbacks.
+    @synchronized (self) {
+        NSInteger current = [self issuedExternalIndexForPathType:[self getCurrentExternalPathType]];
+        paymentAddressChanged = _preIssuedExternalIndex != current;
+        _preIssuedExternalIndex = current;
+        refreshFilter = [self fillAddressGapsAndCheckFilter:isSyncedComplete];
+    }
+    if (refreshFilter) [[BTPeerManager instance] refreshBloomFilterAndMempool];
+    if (paymentAddressChanged) {
+        [[NSNotificationCenter defaultCenter] postNotificationName:kHDAccountPaymentAddressChangedNotification object:[self addressForPath:[self getCurrentExternalPathType]] userInfo:@{kHDAccountPaymentAddressChangedNotificationFirstAdding : @(NO)}];
+    }
+}
+
+- (BOOL)fillAddressGapsAndCheckFilter:(BOOL)isSyncedComplete {
     PathType externalPath = EXTERNAL_ROOT_PATH;
     NSInteger lackOfExternal = [self issuedExternalIndexForPathType:externalPath] + 1 + kBTHDAccountLookAheadSize - [self allGeneratedExternalAddressCountForPathType:externalPath];
     if (lackOfExternal > 0) {
@@ -754,15 +767,11 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
         for (BTHDAccountAddress *address in receiving) {
             if (address.index >= tail) break;
             if ([[self addressForPath:EXTERNAL_BIP49_PATH atIndex:address.index].address isEqualToString:address.address]) {
-                [[BTPeerManager instance] refreshBloomFilterAndMempool];
-                break;
+                return YES;
             }
         }
     }
-
-    if (paymentAddressChanged) {
-        [[NSNotificationCenter defaultCenter] postNotificationName:kHDAccountPaymentAddressChangedNotification object:[self addressForPath:[self getCurrentExternalPathType]] userInfo:@{kHDAccountPaymentAddressChangedNotificationFirstAdding : @(NO)}];
-    }
+    return NO;
 }
 
 - (void)supplyNewInternalKeyForCount:(NSUInteger)count pathType:(PathType)pathType andSyncedComplete:(BOOL)isSyncedComplete {
@@ -810,7 +819,7 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
 }
 
 - (void)updateBalance {
-    _balance = [[BTHDAccountAddressProvider instance] getHDAccountConfirmedBalance:self.hdAccountId] + [self calculateUnconfirmedBalance];
+    [self getDeltaBalance];
 }
 
 - (uint64_t)calculateUnconfirmedBalance {
@@ -958,9 +967,12 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
 }
 
 - (int64_t)getDeltaBalance {
-    uint64_t oldBalance = self.balance;
-    [self updateBalance];
-    return self.balance - oldBalance;
+    // A history write and a peer receipt can refresh this account concurrently.
+    @synchronized (self) {
+        uint64_t oldBalance = _balance;
+        _balance = [[BTHDAccountAddressProvider instance] getHDAccountConfirmedBalance:self.hdAccountId] + [self calculateUnconfirmedBalance];
+        return _balance - oldBalance;
+    }
 }
 
 - (NSUInteger)elementCountForBloomFilter {
@@ -1072,7 +1084,7 @@ NSComparator const hdTxComparator = ^NSComparisonResult(id obj1, id obj2) {
 }
 
 - (BOOL)initTxs:(NSArray *)txs {
-    [[BTTxProvider instance] addTxs:txs];
+    [[BTTxProvider instance] addTxs:txs forHDAccount:self];
     if (txs.count > 0) {
         [self notificateTx:[txs objectAtIndex:0] withNotificationType:txFromApi];
     }

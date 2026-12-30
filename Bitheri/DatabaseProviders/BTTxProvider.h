@@ -27,8 +27,10 @@
 
 - (void)add:(BTTx *)txItem;
 - (BOOL)saveTransaction:(BTTx *)txItem;
+- (BOOL)saveTransaction:(BTTx *)txItem compressedAccountId:(NSInteger)accountId missingOutputs:(NSIndexSet *)missingOutputs;
 
 - (void)addTxs:(NSArray *)txs;
+- (void)addTxs:(NSArray *)txs forHDAccount:(BTHDAccount *)account;
 
 - (BOOL)isExist:(NSData *)txHash;
 

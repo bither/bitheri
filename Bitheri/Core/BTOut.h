@@ -18,6 +18,7 @@
 
 
 @class BTTx;
+@class BTHDAccount;
 typedef enum {
     unspent = 0,
     spent = 1,
@@ -32,6 +33,11 @@ typedef enum {
 @property(nonatomic, copy) NSData *outScript;
 @property uint64_t outValue;
 @property int outStatus;
+// History can also infer reloadSpent from an address mismatch.
+@property(nonatomic, readonly) BOOL hasExplicitSpend;
+// Transient history metadata. A spend outside the requested addresses is evidence only.
+@property(nonatomic, weak) BTHDAccount *monitoredSpendOwner;
+@property(nonatomic) BOOL supplementalSpend;
 @property(nonatomic, copy) NSString *outAddress;
 
 @property uint64_t coinDepth;

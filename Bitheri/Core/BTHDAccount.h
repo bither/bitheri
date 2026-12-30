@@ -109,6 +109,8 @@
 
 - (NSInteger)getHDAccountId;
 
+- (void)updateBalance;
+
 - (BOOL)requestNewReceivingAddress:(PathType)pathType;
 
 - (BTBIP32Key *)xPub:(NSString *)password;

@@ -313,14 +313,23 @@
 }
 
 - (BOOL)saveTransaction:(BTTx *)txItem {
+    return [self saveTransaction:txItem compressedAccountId:0 missingOutputs:nil];
+}
+
+- (BOOL)saveTransaction:(BTTx *)txItem compressedAccountId:(NSInteger)accountId missingOutputs:(NSIndexSet *)missingOutputs {
     __block BOOL saved = NO;
     [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
-        saved = [self saveTransaction:txItem inDatabase:db];
+        saved = [self saveTransaction:txItem inDatabase:db compressedAccountId:accountId missingOutputs:missingOutputs];
     }];
     return saved;
 }
 
 - (BOOL)saveTransaction:(BTTx *)txItem inDatabase:(FMDatabase *)db {
+    return [self saveTransaction:txItem inDatabase:db compressedAccountId:0 missingOutputs:nil];
+}
+
+- (BOOL)saveTransaction:(BTTx *)txItem inDatabase:(FMDatabase *)db
+    compressedAccountId:(NSInteger)accountId missingOutputs:(NSIndexSet *)missingOutputs {
     if (![db beginTransaction]) return NO;
     NSError *error = nil;
     NSNumber *blockNo = nil;
@@ -359,8 +368,17 @@
     }
 
     // insert outs and get the out\'s addresses
+    NSString *backfillOut = nil;
+    if (accountId > 0) {
+        // A peer replay carries no spend history. Match the original output number even after compression.
+        backfillOut = [NSString stringWithFormat:
+                @"insert or replace into outs(tx_hash,out_sn,out_script,out_value,out_status,out_address,hd_account_id) "
+                 "values(?,?,?,?,coalesce((select out_status from outs where tx_hash=?1 and out_sn=?2 "
+                 "and out_status in (%d,%d)),?),?,?)", spent, reloadSpent];
+    }
     for (BTOut *outItem in txItem.outs) {
-        sql = @"insert or replace into outs(tx_hash,out_sn,out_script,out_value,out_status,out_address,hd_account_id) values(?,?,?,?,?,?,?)";
+        sql = backfillOut && outItem.outStatus == unspent ? backfillOut :
+                @"insert or replace into outs(tx_hash,out_sn,out_script,out_value,out_status,out_address,hd_account_id) values(?,?,?,?,?,?,?)";
         NSNumber *hdAccountId = nil;
         if (outItem.hdAccountId > -1) {
             hdAccountId = @(outItem.hdAccountId);
@@ -373,8 +391,9 @@
             [addressesTxsRels addObject:@[outItem.outAddress, txItem.txHash]];
         }
 
-
-        if (outItem.hdAccountId > -1) {
+        // A replay for another address must not issue HD addresses for outputs already in history.
+        BOOL alreadyStored = accountId > 0 && outItem.hdAccountId == accountId && ![missingOutputs containsIndex:outItem.outSn];
+        if (outItem.hdAccountId > -1 && !alreadyStored) {
             // update hd account address 's issued
             FMResultSet *rs = [db executeQuery:@"select hd_account_id,path_type,address_index "
                                                        " from hd_account_addresses where address=?", outItem.outAddress];
@@ -419,7 +438,12 @@
     return NO;
 }
 
-- (void)addTxs:(NSArray *)txs; {
+- (void)addTxs:(NSArray *)txs {
+    [self addTxs:txs forHDAccount:nil];
+}
+
+- (void)addTxs:(NSArray *)txs forHDAccount:(BTHDAccount *)account {
+    __block BTHDAccount *spendOwner = nil;
     // need update out\'s status in this.
     // need maintain relation table addresses_txs
     [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
@@ -484,7 +508,11 @@
                     [addressesTxsRels addObject:@[outItem.outAddress, txItem.txHash]];
                 }
 
-                if (outItem.hdAccountId > -1) {
+                // The importing account computes its own delta when it posts the notification.
+                BTHDAccount *owner = outItem.monitoredSpendOwner;
+                if (owner && owner != account) {
+                    spendOwner = owner;
+                } else if (outItem.hdAccountId > -1 && !outItem.supplementalSpend) {
                     // update hd account address 's issued
                     FMResultSet *rs = [db executeQuery:@"select hd_account_id,path_type,address_index "
                                                   " from hd_account_addresses where address=?", outItem.outAddress];
@@ -520,8 +548,10 @@
                 [db executeUpdate:sql, array[0], [NSString base58WithData:array[1]]];
             }
         }
-        [db commit];
+        if (![db commit]) spendOwner = nil;
     }];
+    // Balance queries use the same queue, so run only after leaving the write.
+    [spendOwner updateBalance];
 }
 
 - (void)remove:(NSData *)txHash; {

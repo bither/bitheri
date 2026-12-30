@@ -41,6 +41,8 @@
             _outStatus = reloadUnspent;
         } else {
             _outStatus = reloadSpent;
+            _hasExplicitSpend = [spentByTx isKindOfClass:NSString.class] &&
+                    spentByTx.length == 64 && spentByTx.hexToData.length == 32;
         }
     } else{
         if (_outAddress != NULL && ![_outAddress isEqualToString:unspentOutAddress]) {
@@ -62,6 +64,7 @@
     _outAddress = [[[BTScript alloc] initWithProgram:_outScript] getToAddress];
     if ([blockchairJsonObject getBoolFromDict:@"is_spent"]) {
         _outStatus = reloadSpent;
+        _hasExplicitSpend = [@YES isEqual:blockchairJsonObject[@"is_spent"]];
     } else {
         _outStatus = reloadUnspent;
     }

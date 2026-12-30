@@ -379,16 +379,14 @@
     }
 
     BOOL isRegister = NO;
-    BTTx *compressedTx;
     if (![[BTHDAccountAddressProvider instance] populateOutHDAccountId:tx]) {
         if (writeFailed) *writeFailed = YES;
         return NO;
     }
-    if (txNotificationType != txSend) {
-        compressedTx = [self compressTx:tx];
-    } else {
-        compressedTx = tx;
-    }
+    NSInteger monitoredId = txNotificationType == txReceive ? self.hdAccountMonitored.getHDAccountId : 0;
+    NSMutableIndexSet *missingMonitored = txNotificationType == txSend ? nil :
+            [self compressReceipt:tx monitoredAccountId:monitoredId];
+    NSInteger compressedAccountId = missingMonitored.count ? monitoredId : 0;
     NSMutableSet *needNotifyAddressHashSet = [NSMutableSet new];
 //    NSMutableSet *needNotifyHDAccountHS = [NSMutableSet new];
     NSMutableArray *relatedAddresses = [NSMutableArray new];
@@ -403,7 +401,7 @@
 //        [relatedAddressesHS addObject:hdAccountAddress.address];
 //    }
 
-    for (BTOut *out in compressedTx.outs) {
+    for (BTOut *out in tx.outs) {
         NSString *outAddress = out.outAddress;
         if ([self.addressesSet containsObject:outAddress]) {
             [needNotifyAddressHashSet addObject:outAddress];
@@ -427,13 +425,16 @@
 //            if ([needNotifyHDAccountHS containsObject:outAddress]) {
 //                [needNotifyHDAccountHS removeObject:outAddress];
 //            }
-            if (out.hdAccountId > 0 && [needNotifyHDAccountIdHS containsObject:@(out.hdAccountId)]) {
+            if (out.hdAccountId > 0) {
                 [needNotifyHDAccountIdHS removeObject:@(out.hdAccountId)];
+                if (out.hdAccountId == monitoredId) [missingMonitored removeIndex:out.outSn];
             }
         }
+        // Older history pages can contain only some outputs of the same account.
+        if (missingMonitored.count) [needNotifyHDAccountIdHS addObject:@(monitoredId)];
         isRegister = YES;
     } else {
-        NSArray *inAddresses = [[BTTxProvider instance] getInAddresses:compressedTx];
+        NSArray *inAddresses = [[BTTxProvider instance] getInAddresses:tx];
         NSArray *accountIds = inAddresses ? [[BTHDAccountAddressProvider instance] getRelatedHDAccountIdListFromAddresses:inAddresses] : nil;
         if (!accountIds) {
             if (writeFailed) *writeFailed = YES;
@@ -453,15 +454,16 @@
         isRegister = needNotifyAddressHashSet.count > 0 || needNotifyHDAccountIdHS.count > 0;
     }
     if (needNotifyAddressHashSet.count > 0 || needNotifyHDAccountIdHS.count > 0) {
-        if (![[BTTxProvider instance] saveTransaction:compressedTx]) {
+        if (![[BTTxProvider instance] saveTransaction:tx compressedAccountId:compressedAccountId
+                                      missingOutputs:missingMonitored]) {
             if (writeFailed) *writeFailed = YES;
             return NO;
         }
-        DDLogDebug(@"register tx %@", [NSString hexWithHash:compressedTx.txHash]);
+        DDLogDebug(@"register tx %@", [NSString hexWithHash:tx.txHash]);
     }
     for (BTAddress *address in [BTAddressManager instance].allAddresses) {
         if ([needNotifyAddressHashSet containsObject:address.address]) {
-            [address registerTx:compressedTx withTxNotificationType:txNotificationType];
+            [address registerTx:tx withTxNotificationType:txNotificationType];
         }
     }
 
@@ -475,12 +477,14 @@
 //    if (needNotifyHDAddressList.count > 0) {
 //        [self.hdAccountHot onNewTx:compressedTx withRelatedAddresses:needNotifyHDAddressList andTxNotificationType:txNotificationType];
 //    }
+    BOOL notifiedMonitored = NO;
     for (NSNumber *hdAccountId in needNotifyHDAccountIdHS) {
         if ([self hasHDAccountHot] && [self.hdAccountHot getHDAccountId] == [hdAccountId intValue]) {
             [self.hdAccountHot onNewTx:tx andTxNotificationType:txNotificationType];
         }
-        if ([self hasHDAccountMonitored] && self.hdAccountMonitored.getHDAccountId == hdAccountId.intValue) {
+        if (!notifiedMonitored && [self hasHDAccountMonitored] && self.hdAccountMonitored.getHDAccountId == hdAccountId.intValue) {
             [self.hdAccountMonitored onNewTx:tx andTxNotificationType:txNotificationType];
+            notifiedMonitored = txNotificationType == txReceive;
         }
     }
 
@@ -592,59 +596,56 @@
     }
 }
 
-- (NSArray *)compressTxsForApi:(NSArray *)txList andAddress:(NSString *)address; {
-    NSMutableDictionary *txDict = [NSMutableDictionary new];
-    for (BTTx *tx in txList) {
-        txDict[tx.txHash] = tx;
-        [[BTHDAccountAddressProvider instance] updateOutHDAccountId:tx];
-    }
-    NSMutableArray *txArr = [NSMutableArray array];
-    BTTxProvider *txProvider = [BTTxProvider instance];
-    for (BTTx *tx in txList) {
-        if (![self isSendFromMe:tx andTxHashDict:txDict andAddress:address] && tx.outs.count > COMPRESS_OUT_NUM) {
-            NSMutableArray *outList = [NSMutableArray new];
-            for (BTOut *out in tx.outs) {
-                if ([out.outAddress isEqualToString:address]) {
-                    [outList addObject:out];
-                }
-            }
-            tx.outs = outList;
-        }
-        BTTx *existTx = [txProvider getTxDetailByTxHash:tx.txHash];
-        if (existTx == NULL) {
-            [txArr addObject:tx];
-            continue;
-        }
-        for (int i = 0; i < tx.outs.count; i++) {
-            BTOut *out = tx.outs[i];
-            if (out.outStatus == reloadSpent) {
-                BTOut *existOut = existTx.outs[i];
-                out.outStatus = existOut.outStatus;
-                [tx.outs replaceObjectAtIndex:i withObject:out];
+- (void)mergeHistoryOutputs:(BTTx *)tx existing:(BTTx *)existing keepingAddresses:(NSSet *)addresses {
+    if (!addresses && !existing) return;
+    NSMutableArray *kept = addresses ? [NSMutableArray array] : nil;
+    BTHDAccount *monitored = addresses.count && self.isReady && existing.source == 0 ? self.hdAccountMonitored : nil;
+    NSInteger monitoredId = monitored.getHDAccountId;
+    BOOL hasPageOutput = NO;
+    if (monitoredId > 0) {
+        for (BTOut *out in tx.outs) {
+            if (out.outAddress && [addresses containsObject:out.outAddress]) {
+                hasPageOutput = YES;
+                break;
             }
         }
-        [txArr addObject:tx];
     }
-    return txArr;
+
+    // Compressed pages can contain different subsets. Only the original output number is stable.
+    NSMutableDictionary<NSNumber *, BTOut *> *byIndex = nil;
+    if (existing) {
+        byIndex = [NSMutableDictionary dictionaryWithCapacity:existing.outs.count];
+        for (BTOut *out in existing.outs) byIndex[@(out.outSn)] = out;
+    }
+    for (BTOut *out in tx.outs) {
+        BOOL requested = !addresses || (out.outAddress && [addresses containsObject:out.outAddress]);
+        if (out.outStatus == reloadSpent) {
+            BTOut *stored = byIndex[@(out.outSn)];
+            // A spent output may be absent from the remaining UTXO addresses.
+            // Only an explicit spend can override a peer receipt or cross that boundary.
+            BOOL reported = hasPageOutput && out.hdAccountId == monitoredId && out.hasExplicitSpend &&
+                    (!stored || ([out.outAddress isEqualToString:stored.outAddress] &&
+                     (stored.hdAccountId <= 0 || stored.hdAccountId == monitoredId) &&
+                     (stored.outStatus == unspent || stored.outStatus == reloadUnspent)));
+            out.monitoredSpendOwner = reported ? monitored : nil;
+            out.supplementalSpend = reported && !requested;
+            if (reported) {
+                requested = YES;
+            } else if (stored) {
+                out.outStatus = stored.outStatus;
+            }
+        }
+        if (requested) [kept addObject:out];
+    }
+    if (kept) tx.outs = kept;
 }
 
-- (BOOL)isSendFromMe:(BTTx *)tx andTxHashDict:(NSDictionary *)txDict andAddress:(NSString *)address; {
-    for (BTIn *btIn in tx.ins) {
-        if (txDict[btIn.prevTxHash] != nil) {
-            BTTx *prevTx = txDict[btIn.prevTxHash];
-            for (BTOut *out in prevTx.outs) {
-                if (out.outSn == btIn.prevOutSn) {
-                    if ([out.outAddress isEqualToString:address]) {
-                        return YES;
-                    }
-                }
-            }
-        }
-    }
-    return NO;
+- (NSArray *)compressTxsForApi:(NSArray *)txList andAddress:(NSString *)address {
+    return [self compressTxsForApi:txList andAddressArr:address ? @[address] : @[]];
 }
 
 - (NSArray *)compressTxsForApi:(NSArray *)txList andAddressArr:(NSArray *)addressArr {
+    NSSet *addresses = [NSSet setWithArray:addressArr ?: @[]];
     NSMutableDictionary *txDict = [NSMutableDictionary new];
     for (BTTx *tx in txList) {
         txDict[tx.txHash] = tx;
@@ -653,28 +654,9 @@
     NSMutableArray *txArr = [NSMutableArray array];
     BTTxProvider *txProvider = [BTTxProvider instance];
     for (BTTx *tx in txList) {
-        if (![self isSendFromMe:tx andTxHashDict:txDict andAddressArr:addressArr] && tx.outs.count > COMPRESS_OUT_NUM) {
-            NSMutableArray *outList = [NSMutableArray new];
-            for (BTOut *out in tx.outs) {
-                if ([addressArr containsObject:out.outAddress]) {
-                    [outList addObject:out];
-                }
-            }
-            tx.outs = outList;
-        }
-        BTTx *existTx = [txProvider getTxDetailByTxHash:tx.txHash];
-        if (existTx == NULL) {
-            [txArr addObject:tx];
-            continue;
-        }
-        for (int i = 0; i < tx.outs.count; i++) {
-            BTOut *out = tx.outs[i];
-            if (out.outStatus == reloadSpent) {
-                BTOut *existOut = existTx.outs[i];
-                out.outStatus = existOut.outStatus;
-                [tx.outs replaceObjectAtIndex:i withObject:out];
-            }
-        }
+        BOOL compressed = tx.outs.count > COMPRESS_OUT_NUM && ![self isSendFromMe:tx andTxHashDict:txDict andAddressArr:addressArr];
+        [self mergeHistoryOutputs:tx existing:[txProvider getTxDetailByTxHash:tx.txHash]
+                keepingAddresses:compressed ? addresses : nil];
         [txArr addObject:tx];
     }
     return txArr;
@@ -696,7 +678,8 @@
     return NO;
 }
 
-- (BTTx *)compressTx:(BTTx *)tx {
+- (NSMutableIndexSet *)compressReceipt:(BTTx *)tx monitoredAccountId:(NSInteger)monitoredId {
+    NSMutableIndexSet *monitoredOutputs = nil;
     if (![self isSendFromMe:tx] && (!self.hasHDAccountHot || ![self.hdAccountHot isSendFromMe:tx]) && tx.outs.count > COMPRESS_OUT_NUM) {
         NSMutableArray *outList = [NSMutableArray new];
         NSMutableArray *hdAddresses = [NSMutableArray new];
@@ -705,13 +688,17 @@
         }
         for (BTOut *out in tx.outs) {
             NSString *outAddress = out.outAddress;
-            if ([self.addressesSet containsObject:outAddress] || [hdAddresses containsObject:outAddress]) {
+            if (monitoredId > 0 && out.hdAccountId == monitoredId) {
+                if (!monitoredOutputs) monitoredOutputs = [NSMutableIndexSet indexSet];
+                [monitoredOutputs addIndex:out.outSn];
+                [outList addObject:out];
+            } else if ([self.addressesSet containsObject:outAddress] || [hdAddresses containsObject:outAddress]) {
                 [outList addObject:out];
             }
         }
         tx.outs = outList;
     }
-    return tx;
+    return monitoredOutputs;
 }
 
 - (BOOL)isSendFromMe:(BTTx *)tx; {
